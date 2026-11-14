@@ -9176,18 +9176,29 @@ pub fn edit_word(v: &Dec, digits: u32, decs: u32, word: &str) -> Result<String> 
     } else {
         ' '
     };
+    // The positions that take digits: the blanks and the 0 or *. With a
+    // floating currency symbol, its own position takes a digit and the
+    // first of the others none, so the count stays the same (PUB400,
+    // IBM i 7.5, 2026-11-14: a 7,2 field of 12345.67 with '  ,  $0.  '
+    // is '$1,2345.67', a 6,2 field of 1000.00 is '  $1000.00').
+    let mut takes: Vec<usize> = (0..=body_end)
+        .filter(|&i| w[i] == ' ' || Some(i) == stop)
+        .collect();
+    if floating {
+        if !takes.is_empty() {
+            takes.remove(0);
+        }
+        if let Some(s) = stop {
+            takes.push(s - 1);
+            takes.sort_unstable();
+        }
+    }
     let mut out: Vec<char> = Vec::with_capacity(w.len());
     let mut significant = false;
     let mut forced = false;
     let mut first_digit: Option<usize> = None;
     for (i, &c) in w.iter().enumerate().take(body_end + 1) {
-        // A floating currency symbol takes no position of its own: it
-        // goes in front of the first digit printed, after the body is
-        // built.
-        if floating && Some(i + 1) == stop {
-            continue;
-        }
-        if c == ' ' || Some(i) == stop {
+        if takes.binary_search(&i).is_ok() {
             let dg = ds.next().unwrap_or('0');
             if significant || forced || dg != '0' {
                 if !significant && !forced {
@@ -9214,9 +9225,14 @@ pub fn edit_word(v: &Dec, digits: u32, decs: u32, word: &str) -> Result<String> 
             out.push(fill);
         }
     }
+    // A floating currency symbol prints just before the first digit or
+    // the first constant printed, in the position there.
     if floating {
         let k = first_digit.unwrap_or(out.len());
-        out.insert(k, '$');
+        match k.checked_sub(1).and_then(|p| out.get_mut(p)) {
+            Some(slot) => *slot = '$',
+            None => out.insert(k, '$'),
+        }
     }
     // Status: up to and including the first CR, or a minus that ends the
     // edit word.
@@ -9906,6 +9922,24 @@ mod tests {
         assert_eq!(ew("1000.00", 6, 2, "  ,  $0.  "), " $1,000.00");
         // The ampersand is a blank.
         assert_eq!(ew("12", 2, 0, "  &DOLLARS"), "12 DOLLARS");
+    }
+
+    #[test]
+    fn edit_word_floating_currency() {
+        // Source: golden capture tools/golden/native39 n39_a, n39_b
+        // (PUB400, IBM i 7.5, 2026-11-14) and tools/golden/native37
+        // n37_editw, case EW DOLLAR: the $ just before the 0 takes a
+        // digit, the first digit position none, and the $ prints just
+        // before the first digit or constant printed.
+        let ew =
+            |v: &str, n: u32, d: u32, w: &str| edit_word(&Dec::parse(v).unwrap(), n, d, w).unwrap();
+        assert_eq!(ew("1000.00", 6, 2, "  ,  $0.  "), "  $1000.00");
+        assert_eq!(ew(".05", 6, 2, "  ,  $0.  "), "      $.05");
+        assert_eq!(ew("1234.56", 6, 2, "  ,  $0.  "), "  $1234.56");
+        assert_eq!(ew("1000.00", 7, 2, "  ,  $0.  "), "  $1000.00");
+        assert_eq!(ew(".05", 7, 2, "  ,  $0.  "), "      $.05");
+        assert_eq!(ew("12345.67", 7, 2, "  ,  $0.  "), "$1,2345.67");
+        assert_eq!(ew("-1234.56", 9, 2, "   ,   , $0.  "), "     $1,234.56");
     }
 
     #[test]
