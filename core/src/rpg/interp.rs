@@ -3427,18 +3427,29 @@ impl<'a> Machine<'a> {
                 ext,
                 right,
             } => {
-                // The target's digits count in the intermediate results'
-                // most digits (tools/golden/native231 n231_prc, PUB400,
-                // IBM i 7.5, 2026-11-27: 1 / 3 assigned to a 31,30 field
-                // has 30 decimals, to a 63,62 field 62; in %CHAR 29).
-                let digits = match self.type_of(target) {
-                    Some(t) if t.is_numeric() => t.precision().0,
-                    _ => 0,
+                // A whole array assigned a whole array: its elements as a
+                // list (PUB400, IBM i 7.5, 2026-11-21: W DIM(5) = S DIM(3)
+                // sets W's first three elements).
+                let whole = |m: &Self, e: &Expr| {
+                    matches!(e, Expr::Name { parts, args: None }
+                        if matches!(m.sym(&parts.join(".")), Some(Sym::Var(v)) if v.dim > 0))
                 };
-                let saved = std::mem::replace(&mut self.prec_target, digits);
-                let v = self.eval(value);
-                self.prec_target = saved;
-                let mut v = v?;
+                let mut v = if whole(self, target) && whole(self, value) {
+                    Value::List(self.list_of(value)?)
+                } else {
+                    // The target's digits count in the intermediate results'
+                    // most digits (tools/golden/native231 n231_prc, PUB400,
+                    // IBM i 7.5, 2026-11-27: 1 / 3 assigned to a 31,30 field
+                    // has 30 decimals, to a 63,62 field 62; in %CHAR 29).
+                    let digits = match self.type_of(target) {
+                        Some(t) if t.is_numeric() => t.precision().0,
+                        _ => 0,
+                    };
+                    let saved = std::mem::replace(&mut self.prec_target, digits);
+                    let v = self.eval(value);
+                    self.prec_target = saved;
+                    v?
+                };
                 // A hexadecimal literal assigned to an integer or unsigned
                 // field: its bytes as an unsigned number (XMLSERVICE's
                 // convPad = x'40' on a 10I 0 field gives 64).
