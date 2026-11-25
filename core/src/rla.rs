@@ -94,7 +94,15 @@ pub struct OpenFile {
     /// What locks are taken on: the physical file (`LIB/FILE`), also when
     /// this is a logical file over it.
     lock_name: String,
+    /// Input records are blocked (`with_blocking`): a READ fetches the
+    /// next records with the one it reads.
+    blocking: bool,
+    /// The records fetched ahead, in order, for the next READs.
+    block: std::collections::VecDeque<(Record, i64)>,
 }
+
+/// How many records a blocked READ fetches at once.
+const BLOCK_RECORDS: usize = 100;
 
 /// Advisory lock class for record locks (a hash of the physical file
 /// name is the first key, the relative record number the second).
@@ -179,6 +187,7 @@ impl OpenFile {
     /// Back to a record (a change made again after its *BEFORE trigger
     /// programs).
     pub fn set_current_rrn(&mut self, rrn: Option<i64>) {
+        self.block.clear();
         self.current_rrn = rrn;
     }
 
@@ -193,7 +202,19 @@ impl OpenFile {
             update: false,
             locked: None,
             lock_name: String::new(),
+            blocking: false,
+            block: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Block input records, as the RPG compiler does for an input-only
+    /// file (ILE RPG Reference, BLOCK keyword): sequential READs get the
+    /// records from a block fetched at once, so they do not see changes
+    /// other jobs make to the records already in it. Any other operation
+    /// on the file drops the block.
+    pub fn with_blocking(mut self) -> Self {
+        self.blocking = true;
+        self
     }
 
     pub fn eof(&self) -> bool {
@@ -611,6 +632,7 @@ impl OpenFile {
 
     /// SETLL. An empty key means *LOVAL. Returns %EQUAL.
     pub async fn setll(&mut self, client: &Client, key: &[String]) -> Result<bool> {
+        self.block.clear();
         self.current_rrn = None;
         self.eof = false;
         if key.is_empty() {
@@ -632,6 +654,7 @@ impl OpenFile {
 
     /// SETGT. An empty key means *HIVAL.
     pub async fn setgt(&mut self, _client: &Client, key: &[String]) -> Result<bool> {
+        self.block.clear();
         self.current_rrn = None;
         self.eof = false;
         self.equal = false;
@@ -648,6 +671,7 @@ impl OpenFile {
     // ---- reads ----------------------------------------------------------
 
     pub async fn chain(&mut self, client: &Client, key: &[String]) -> Result<ReadResult> {
+        self.block.clear();
         if key.is_empty() {
             bail!("CHAIN needs a search argument");
         }
@@ -678,10 +702,33 @@ impl OpenFile {
     }
 
     pub async fn read(&mut self, client: &Client) -> Result<ReadResult> {
-        self.read_dir(client, Dir::Forward, None).await
+        if !self.blocking {
+            return self.read_dir(client, Dir::Forward, None).await;
+        }
+        if let Some(next) = self.block.pop_front() {
+            return Ok(self.land(Some(next), Position::End));
+        }
+        let mut params = Vec::new();
+        let Some(where_) = self.position_cond(&Dir::Forward, &mut params)? else {
+            self.eof = true;
+            self.current_rrn = None;
+            return Ok(ReadResult::none());
+        };
+        let sql = format!(
+            "SELECT {} FROM {} AS t WHERE {where_} ORDER BY {} LIMIT {BLOCK_RECORDS}",
+            self.select_list(),
+            self.file.table(),
+            self.order_by(&Dir::Forward)
+        );
+        let rows = client.query_typed(&sql, &as_text(&params)).await?;
+        let mut rows = rows.iter().map(|r| self.row_to_record(r));
+        let first = rows.next();
+        self.block = rows.collect();
+        Ok(self.land(first, Position::End))
     }
 
     pub async fn read_previous(&mut self, client: &Client) -> Result<ReadResult> {
+        self.block.clear();
         self.read_dir(client, Dir::Backward, None).await
     }
 
@@ -691,6 +738,7 @@ impl OpenFile {
         client: &Client,
         key: Option<&[String]>,
     ) -> Result<ReadResult> {
+        self.block.clear();
         let key = self.equal_key(key)?;
         self.read_dir(client, Dir::Forward, Some(key)).await
     }
@@ -700,6 +748,7 @@ impl OpenFile {
         client: &Client,
         key: Option<&[String]>,
     ) -> Result<ReadResult> {
+        self.block.clear();
         let key = self.equal_key(key)?;
         self.read_dir(client, Dir::Backward, Some(key)).await
     }
@@ -754,6 +803,7 @@ impl OpenFile {
     }
 
     pub async fn write(&mut self, client: &Client, rec: &Record) -> Result<i64> {
+        self.block.clear();
         let mut params = Vec::new();
         let vals = self.values_for(rec, &mut params)?;
         let sql = if vals.is_empty() {
@@ -787,6 +837,7 @@ impl OpenFile {
     }
 
     pub async fn update(&mut self, client: &Client, rec: &Record) -> Result<()> {
+        self.block.clear();
         let rrn = self.require_current("UPDATE")?;
         let mut params = Vec::new();
         let vals = self.values_for(rec, &mut params)?;
@@ -850,6 +901,7 @@ impl OpenFile {
     }
 
     pub async fn delete(&mut self, client: &Client) -> Result<()> {
+        self.block.clear();
         self.not_a_view()?;
         let rrn = self.require_current("DELETE")?;
         let n = client

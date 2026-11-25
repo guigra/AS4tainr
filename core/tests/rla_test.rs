@@ -134,6 +134,65 @@ async fn read_returns_key_order_not_arrival_order() {
     assert!(f.read(&client).await.unwrap().eof);
 }
 
+// Record blocking (ILE RPG Reference, "BLOCK(*YES |*NO)", IBM i 7.5,
+// https://www.ibm.com/docs/en/i/7.5.0?topic=keywords-blockyes-no, read
+// 2026-11-25) changes how records are fetched, not which: blocked READs
+// give the records an unblocked READ gives, in key order, past the end of
+// a block too; READP, SETLL and CHAIN go on from the record last read.
+#[tokio::test]
+async fn blocked_reads_give_the_records_unblocked_reads_give() {
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    // 250 records: more than one block of 100.
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {}.custmast (cusno, cusnam, cuscty, cusbal)
+                 SELECT n, 'Customer ' || n, 'City', n FROM generate_series(6, 250) n",
+                catalog::ident(&lib)
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let all = |mut f: rla::OpenFile| {
+        let client = &client;
+        async move {
+            let mut seen = Vec::new();
+            loop {
+                let r = f.read(client).await.unwrap();
+                if r.eof {
+                    break;
+                }
+                seen.push(field(&r, "CUSNO"));
+            }
+            assert!(f.read(client).await.unwrap().eof);
+            seen
+        }
+    };
+    let plain = all(open(&client, &lib, "CUSTMAST").await).await;
+    let blocked = all(open(&client, &lib, "CUSTMAST").await.with_blocking()).await;
+    assert_eq!(plain.len(), 250);
+    assert_eq!(plain.first().map(String::as_str), Some("1"));
+    assert_eq!(plain.last().map(String::as_str), Some("250"));
+    assert_eq!(blocked, plain);
+
+    let mut f = open(&client, &lib, "CUSTMAST").await.with_blocking();
+    for _ in 0..150 {
+        f.read(&client).await.unwrap();
+    }
+    assert_eq!(
+        field(&f.read_previous(&client).await.unwrap(), "CUSNO"),
+        "149"
+    );
+    assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "150");
+    assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "151");
+    f.chain(&client, &k(&["20"])).await.unwrap();
+    assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "21");
+    f.setll(&client, &k(&["240"])).await.unwrap();
+    assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "240");
+}
+
 #[tokio::test]
 async fn chain_found_and_not_found_with_field_formats() {
     let url = require_db!();
