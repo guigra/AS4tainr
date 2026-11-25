@@ -101,6 +101,10 @@ pub struct OpenFile {
 const RECORD_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtext($1), ($2::bigint)::int)";
 const RECORD_TRY_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtext($1), ($2::bigint)::int)";
 const RECORD_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext($1), ($2::bigint)::int)";
+/// A read that moves an update file's lock to another record: the record
+/// locked before is released and the new one tried in one statement.
+const RECORD_MOVE_LOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtext($1), ($2::bigint)::int),
+            pg_try_advisory_lock(hashtext($1), ($3::bigint)::int)";
 
 /// Parameters with their types for `query_typed`/`execute_typed`: the
 /// statement goes to the server in one round trip, as an unnamed
@@ -227,17 +231,32 @@ impl OpenFile {
         } else {
             None
         };
-        if self.locked.is_some() && self.locked != want {
+        let Some(rrn) = want else {
             self.release(client).await?;
-        }
-        let Some(rrn) = want else { return Ok(r) };
+            return Ok(r);
+        };
         if self.locked == Some(rrn) {
             return Ok(r);
         }
-        let got: bool = client
-            .query_typed_one(RECORD_TRY_LOCK_SQL, &lock_params(&self.lock_name, &rrn))
-            .await?
-            .get(0);
+        let got: bool = match self.locked.take() {
+            // One round trip for both, the common case of reading on
+            // through a file opened for update.
+            Some(before) => client
+                .query_typed_one(
+                    RECORD_MOVE_LOCK_SQL,
+                    &[
+                        (&self.lock_name, Type::TEXT),
+                        (&before, Type::INT8),
+                        (&rrn, Type::INT8),
+                    ],
+                )
+                .await?
+                .get(1),
+            None => client
+                .query_typed_one(RECORD_TRY_LOCK_SQL, &lock_params(&self.lock_name, &rrn))
+                .await?
+                .get(0),
+        };
         if !got {
             // WRKACTJOB shows the job waiting for a lock (LCKW).
             let set = |a: &'static str| async move {
