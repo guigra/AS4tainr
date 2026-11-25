@@ -48,6 +48,32 @@ CREATE TABLE IF NOT EXISTS as4tainr.data_queue_entries (
     FOREIGN KEY (library, name) REFERENCES as4tainr.data_queues ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS data_queue_entries_q ON as4tainr.data_queue_entries (library, name, key, id);
+-- A queue made with FORCE(*YES) has its sends and receives forced to
+-- auxiliary storage at once (CL reference, CRTDTAQ, "Force to auxiliary
+-- storage", IBM i 7.5): the transaction that sends or receives one of its
+-- entries waits for the disk when it commits, also in a session that
+-- otherwise does not wait (an RPG program's).
+CREATE OR REPLACE FUNCTION as4tainr.data_queue_forced() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $f$
+DECLARE
+  e record := CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+BEGIN
+  IF current_setting('synchronous_commit') = 'off' AND EXISTS (
+      SELECT 1 FROM as4tainr.data_queues q
+       WHERE q.library = e.library AND q.name = e.name AND q.force) THEN
+    PERFORM set_config('synchronous_commit', 'on', true);
+  END IF;
+  RETURN NULL;
+END $f$;
+DO $d$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                  WHERE tgname = 'data_queue_entries_forced'
+                    AND tgrelid = 'as4tainr.data_queue_entries'::regclass) THEN
+    CREATE TRIGGER data_queue_entries_forced
+      AFTER INSERT OR DELETE ON as4tainr.data_queue_entries
+      FOR EACH ROW EXECUTE FUNCTION as4tainr.data_queue_forced();
+  END IF;
+END $d$;
 "#;
 
 /// The most a data queue entry can hold (CRTDTAQ MAXLEN).

@@ -10767,6 +10767,146 @@ async fn sql_rows(client: &tokio_postgres::Client, url: &str, lib: &str, q: &str
     }
 }
 
+/// A change to a journaled file waits for the disk when it commits, also
+/// in a session that otherwise does not wait (an RPG program's, or its
+/// embedded SQL's with commit level *NONE): as4tainr's journals have no
+/// journal caching, and without it a job waits until each journal entry
+/// is on disk (IBM Docs, "Journal cache", IBM i 7.5,
+/// https://www.ibm.com/docs/api/v1/content/ssw_ibm_i_75/rzaki/rzakijrncache.htm,
+/// read 2026-12-26). A change to a file that is not journaled does not
+/// wait (CRTPF FRCRATIO(*NONE), its default).
+#[tokio::test]
+async fn a_journaled_change_waits_for_the_disk() {
+    use as4tainr_core::commands::{Environment, Job};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let mut job = Job {
+        client: &client,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: vec![lib.clone()],
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    let session = runtime::connect_db(&url).await.unwrap();
+    session
+        .batch_execute("SET synchronous_commit TO off")
+        .await
+        .unwrap();
+    let table = format!("{}.custmast", catalog::ident(&lib));
+    // The commit setting a transaction ends with, after one insert.
+    let insert = |n: i32| {
+        let (session, table) = (&session, &table);
+        async move {
+            session.batch_execute("BEGIN").await.unwrap();
+            session
+                .batch_execute(&format!(
+                    "INSERT INTO {table} (cusno, cusnam, cuscty, cusbal) VALUES ({n}, 'X', 'Y', 0)"
+                ))
+                .await
+                .unwrap();
+            let r = session
+                .query_one("SHOW synchronous_commit", &[])
+                .await
+                .unwrap();
+            session.batch_execute("COMMIT").await.unwrap();
+            r.get::<_, String>(0)
+        }
+    };
+    assert_eq!(insert(10).await, "off");
+    for c in [
+        format!("CRTJRNRCV JRNRCV({lib}/RCV0001)"),
+        format!("CRTJRN JRN({lib}/JRN) JRNRCV({lib}/RCV0001)"),
+        format!("STRJRNPF FILE({lib}/CUSTMAST) JRN({lib}/JRN)"),
+    ] {
+        cl_cmd(&mut job, c).await.unwrap();
+    }
+    assert_eq!(insert(11).await, "on");
+    // The next transaction is the session's own again.
+    let r = session
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .unwrap();
+    assert_eq!(r.get::<_, String>(0), "off");
+}
+
+/// A data queue made with FORCE(*YES) has its sends and receives forced
+/// to auxiliary storage at once, one with FORCE(*NO) (the default) does
+/// not (IBM Docs, "Create Data Queue (CRTDTAQ)", Force to auxiliary
+/// storage (FORCE), IBM i 7.5,
+/// https://www.ibm.com/docs/en/i/7.5.0?topic=ssw_ibm_i_75/cl/crtdtaq.htm,
+/// read 2026-12-26): a send or receive on the first waits for the disk
+/// when it commits, also in a session that otherwise does not wait (an
+/// RPG program's).
+#[tokio::test]
+async fn a_forced_data_queue_waits_for_the_disk() {
+    use as4tainr_core::commands::{Environment, Job};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let mut job = Job {
+        client: &client,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: vec![lib.clone()],
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    for c in [
+        format!("CRTDTAQ DTAQ({lib}/FORCED) MAXLEN(10) FORCE(*YES)"),
+        format!("CRTDTAQ DTAQ({lib}/PLAIN) MAXLEN(10)"),
+    ] {
+        cl_cmd(&mut job, c).await.unwrap();
+    }
+    let session = runtime::connect_db(&url).await.unwrap();
+    session
+        .batch_execute("SET synchronous_commit TO off")
+        .await
+        .unwrap();
+    // The commit setting a transaction ends with, after one statement.
+    let ends_with = |sql: String| {
+        let session = &session;
+        async move {
+            session.batch_execute("BEGIN").await.unwrap();
+            session.batch_execute(&sql).await.unwrap();
+            let r = session
+                .query_one("SHOW synchronous_commit", &[])
+                .await
+                .unwrap();
+            session.batch_execute("COMMIT").await.unwrap();
+            r.get::<_, String>(0)
+        }
+    };
+    let lit = format!("'{lib}'");
+    let send = |q: &str| {
+        format!(
+            "INSERT INTO as4tainr.data_queue_entries (library, name, data) \
+             VALUES ({lit}, '{q}', '\\x40'::bytea)"
+        )
+    };
+    let receive = |q: &str| {
+        format!("DELETE FROM as4tainr.data_queue_entries WHERE library = {lit} AND name = '{q}'")
+    };
+    assert_eq!(ends_with(send("PLAIN")).await, "off");
+    assert_eq!(ends_with(receive("PLAIN")).await, "off");
+    assert_eq!(ends_with(send("FORCED")).await, "on");
+    assert_eq!(ends_with(receive("FORCED")).await, "on");
+    let r = session
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .unwrap();
+    assert_eq!(r.get::<_, String>(0), "off");
+}
+
 /// Journals (CL reference: CRTJRNRCV, CRTJRN, STRJRNPF, CHGJRN, DLTJRNRCV,
 /// ENDJRNPF; Db2 for i services: DISPLAY_JOURNAL). With IMAGES(*BOTH) an
 /// SQL INSERT is an R PT entry, an UPDATE R UB and R UP, a DELETE R DL;

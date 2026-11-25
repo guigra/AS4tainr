@@ -211,6 +211,14 @@ DECLARE
 BEGIN
   SELECT jid, receiver_lib, receiver INTO j FROM as4tainr.journals WHERE library = jlib AND name = jname;
   IF NOT FOUND THEN RETURN NULL; END IF;
+  -- The transaction that writes a journal entry waits for the disk when it
+  -- commits, whatever its session does otherwise: without journal caching
+  -- a job waits for each journal entry to be written to disk (IBM Docs,
+  -- "Journal cache", IBM i 7.5). Only a session that does not wait is
+  -- changed: one that waits for more (a standby's) keeps its setting.
+  IF current_setting('synchronous_commit') = 'off' THEN
+    PERFORM set_config('synchronous_commit', 'on', true);
+  END IF;
   usr := coalesce(nullif(current_setting('as4tainr.user', true), ''), nullif(split_part(job, '/', 2), ''), upper(session_user));
   IF jcode NOT IN ('C', 'F', 'J') AND current_setting('as4tainr.cmt', true) = '1' THEN
     cc := nullif(current_setting('as4tainr.cc_' || j.jid, true), '')::numeric;
