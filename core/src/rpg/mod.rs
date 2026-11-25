@@ -813,10 +813,20 @@ async fn call_any(
             job.as_deref(),
             crate::runtime::default_record_wait(),
         ))?;
-        // The program, for the journal entries of its changes.
+        // The program, for the journal entries of its changes. And no
+        // wait for the disk at each commit: the program's changes outside
+        // commitment control (each record operation commits on its own)
+        // go to disk when the system decides, as with CRTPF's
+        // FRCRATIO(*NONE), its default (IBM Docs, "Create Physical File
+        // (CRTPF)", Records to force a write (FRCRATIO), IBM i 7.5,
+        // https://www.ibm.com/docs/en/i/7.5.0?topic=ssw_ibm_i_75/cl/crtpf.htm,
+        // read 2026-11-25). PostgreSQL then keeps every change in
+        // order and consistent, but a crash of the server can lose the
+        // last fraction of a second of them. A commitment definition's
+        // session (cmtctl.rs) keeps waiting for the disk at COMMIT.
         rt.block_on(client.execute(
             "SELECT set_config('as4tainr.program', $1, false), set_config('as4tainr.program_lib', $2, false),
-                    set_config('as4tainr.user', $3, false)",
+                    set_config('as4tainr.user', $3, false), set_config('synchronous_commit', 'off', false)",
             &[&name.to_ascii_uppercase(), &library.clone().unwrap_or_default(), &user],
         ))?;
         // The job number of "000123/USER/NAME".
