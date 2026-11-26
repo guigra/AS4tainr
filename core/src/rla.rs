@@ -110,6 +110,18 @@ pub struct OpenFile {
 /// once instead of at every READ, CHAIN, WRITE or UPDATE. What a statement
 /// returns does not change: each one still runs against the table as it
 /// is when it runs.
+///
+/// A prepared statement fails where its SQL text would not in two cases
+/// only, and neither can arise here:
+/// - its result's types changed with the table (0A000): every column a
+///   record operation returns is text (`FieldDef::read_expr`) and `rrn`
+///   is bigint, whatever the table's columns are;
+/// - it is used on another connection (26000): the RPG engine uses an open
+///   file on the one connection its machine borrows for its whole run, and
+///   drops the statements (`forget_statements`) when the run ends, before
+///   the file is kept for the program's next call.
+///
+/// So no error is retried: an error is the one the SQL text gives.
 #[derive(Default)]
 struct Statements {
     /// The connection they were prepared on (its address): statements of
@@ -122,14 +134,6 @@ struct Statements {
 /// they are all dropped (and closed on the server) and prepared again as
 /// needed.
 const MAX_STATEMENTS: usize = 32;
-
-/// A prepared statement PostgreSQL no longer accepts: the table's columns
-/// changed since it was prepared ("cached plan must not change result
-/// type", 0A000), or the server does not have it (26000).
-fn stale_statement(e: &tokio_postgres::Error) -> bool {
-    e.as_db_error()
-        .is_some_and(|d| matches!(d.code().code(), "0A000" | "26000"))
-}
 
 /// How many records a blocked READ fetches at once.
 const BLOCK_RECORDS: usize = 100;
@@ -248,6 +252,14 @@ impl OpenFile {
         self
     }
 
+    /// Drop the prepared statements (closed on the server): the file's
+    /// next operation may be on another connection.
+    pub fn forget_statements(&mut self) {
+        if let Some(cache) = self.statements.as_mut() {
+            *cache = Statements::default();
+        }
+    }
+
     /// Run a record operation's statement, whose parameters are all text:
     /// prepared once when the file has the statement cache, else as an
     /// unnamed statement in one round trip.
@@ -260,6 +272,8 @@ impl OpenFile {
         let Some(cache) = self.statements.as_mut() else {
             return client.query_typed(sql, &as_text(params)).await;
         };
+        // Another connection than the statements': they are dropped (a
+        // live connection's address is its own; see `Statements`).
         let id = client as *const Client as usize;
         if cache.client != id {
             cache.by_sql.clear();
@@ -267,28 +281,19 @@ impl OpenFile {
         }
         let refs: Vec<&(dyn ToSql + Sync)> =
             params.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
-        let types = vec![Type::TEXT; params.len()];
-        let mut retried = false;
-        loop {
-            let st = match cache.by_sql.get(sql) {
-                Some(st) => st.clone(),
-                None => {
-                    if cache.by_sql.len() >= MAX_STATEMENTS {
-                        cache.by_sql.clear();
-                    }
-                    let st = client.prepare_typed(sql, &types).await?;
-                    cache.by_sql.insert(sql.to_string(), st.clone());
-                    st
+        let st = match cache.by_sql.get(sql) {
+            Some(st) => st.clone(),
+            None => {
+                if cache.by_sql.len() >= MAX_STATEMENTS {
+                    cache.by_sql.clear();
                 }
-            };
-            match client.query(&st, &refs).await {
-                Err(e) if !retried && stale_statement(&e) => {
-                    cache.by_sql.remove(sql);
-                    retried = true;
-                }
-                r => return r,
+                let types = vec![Type::TEXT; params.len()];
+                let st = client.prepare_typed(sql, &types).await?;
+                cache.by_sql.insert(sql.to_string(), st.clone());
+                st
             }
-        }
+        };
+        client.query(&st, &refs).await
     }
 
     /// Block input records, as the RPG compiler does for an input-only

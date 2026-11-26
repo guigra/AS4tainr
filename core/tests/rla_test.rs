@@ -238,8 +238,9 @@ async fn prepared_statements_see_the_file_as_it_is_at_each_operation() {
         seen.push(field(&r, "CUSNO"));
     }
     assert_eq!(seen, ["3", "4", "5", "6"]);
-    // A column added to the table while the file is open: the statements
-    // already prepared still run.
+    // The table changed while the file is open, a column added and a
+    // column's type changed: the statements already prepared still run
+    // (what they return is text whatever the column types are).
     other
         .execute(
             &format!("ALTER TABLE {table} ADD COLUMN extra integer"),
@@ -247,6 +248,17 @@ async fn prepared_statements_see_the_file_as_it_is_at_each_operation() {
         )
         .await
         .unwrap();
+    other
+        .execute(
+            &format!("ALTER TABLE {table} ALTER COLUMN cusbal TYPE numeric(11, 2)"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        field(&f.read_previous(&client).await.unwrap(), "CUSNO"),
+        "6"
+    );
     assert_eq!(
         field(&f.chain(&client, &k(&["4"])).await.unwrap(), "CUSNO"),
         "4"
