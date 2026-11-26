@@ -2353,6 +2353,12 @@ impl<'a> Machine<'a> {
         if blocks_input(self.prog, i) {
             open = open.with_blocking();
         }
+        // Outside commitment control the file's connection runs each
+        // statement on its own (no transaction block), so its record
+        // operations can use prepared statements (rla::Statements).
+        if self.files[i].cmt.is_none() {
+            open = open.with_statement_cache();
+        }
         if update {
             let (lib, pf) = self.block(crate::catalog::physical_file_of(
                 self.io.client,

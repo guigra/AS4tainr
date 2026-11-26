@@ -193,6 +193,97 @@ async fn blocked_reads_give_the_records_unblocked_reads_give() {
     assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "240");
 }
 
+// Prepared statements (rla::OpenFile::with_statement_cache) change how a
+// record operation's statement reaches the database, not what it sees:
+// without blocking, each READ and CHAIN sees the file as it is then,
+// another job's changes too (ILE RPG Reference, "BLOCK(*YES |*NO)", IBM i
+// 7.5, https://www.ibm.com/docs/en/i/7.5.0?topic=keywords-blockyes-no,
+// read 2026-11-25: only blocked input records are fetched ahead), and an
+// UPDATE of a record another job deleted fails as before (CPF5013).
+#[tokio::test]
+async fn prepared_statements_see_the_file_as_it_is_at_each_operation() {
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let other = runtime::connect_db(&url).await.unwrap();
+    let table = format!("{}.custmast", catalog::ident(&lib));
+    let mut f = open(&client, &lib, "CUSTMAST").await.with_statement_cache();
+    assert_eq!(field(&f.read(&client).await.unwrap(), "CUSNO"), "1");
+    // Another job changes the next record and adds one: the same prepared
+    // statements see both.
+    other
+        .execute(
+            &format!("UPDATE {table} SET cusbal = 7.77 WHERE cusno = 2"),
+            &[],
+        )
+        .await
+        .unwrap();
+    other
+        .execute(
+            &format!(
+                "INSERT INTO {table} (cusno, cusnam, cuscty, cusbal) VALUES (6, 'Six', 'City', 6)"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let r = f.read(&client).await.unwrap();
+    assert_eq!(field(&r, "CUSNO"), "2");
+    assert_eq!(field(&r, "CUSBAL"), "7.77");
+    let mut seen = Vec::new();
+    loop {
+        let r = f.read(&client).await.unwrap();
+        if r.eof {
+            break;
+        }
+        seen.push(field(&r, "CUSNO"));
+    }
+    assert_eq!(seen, ["3", "4", "5", "6"]);
+    // A column added to the table while the file is open: the statements
+    // already prepared still run.
+    other
+        .execute(
+            &format!("ALTER TABLE {table} ADD COLUMN extra integer"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        field(&f.chain(&client, &k(&["4"])).await.unwrap(), "CUSNO"),
+        "4"
+    );
+    let mut rec = rla::Record::new();
+    rec.insert("CUSBAL".into(), "0.10".into());
+    f.update(&client, &rec).await.unwrap();
+    assert_eq!(
+        field(&f.chain(&client, &k(&["4"])).await.unwrap(), "CUSBAL"),
+        "0.10"
+    );
+    // The record read is deleted by the other job: UPDATE fails.
+    other
+        .execute(&format!("DELETE FROM {table} WHERE cusno = 4"), &[])
+        .await
+        .unwrap();
+    let err = f.update(&client, &rec).await.unwrap_err().to_string();
+    assert!(err.contains("CPF5013"), "{err}");
+    // WRITE with a prepared statement; a duplicate key still CPF5026.
+    let mut new = rla::Record::new();
+    for (n, v) in [
+        ("CUSNO", "7"),
+        ("CUSNAM", "Seven"),
+        ("CUSCTY", "City"),
+        ("CUSBAL", "7"),
+    ] {
+        new.insert(n.into(), v.into());
+    }
+    f.write(&client, &new).await.unwrap();
+    let err = f.write(&client, &new).await.unwrap_err().to_string();
+    assert!(err.contains("CPF5026"), "{err}");
+    assert_eq!(
+        field(&f.chain(&client, &k(&["7"])).await.unwrap(), "CUSNAM").trim_end(),
+        "Seven"
+    );
+}
+
 #[tokio::test]
 async fn chain_found_and_not_found_with_field_formats() {
     let url = require_db!();
