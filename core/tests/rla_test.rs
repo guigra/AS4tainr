@@ -3051,10 +3051,15 @@ async fn cl_programs_control_flow() {
   SNDPGMMSG MSG(%TRIM(&T))
   CALL PGM(CLCHILD) PARM('abc' &N)
 ENDPGM";
+    // %CHAR takes one operand on IBM i (`%CHAR(&B * 2)` is CPD0058:
+    // tools/golden/native234, PUB400, IBM i 7.5, 2026-11-27), so the
+    // double goes through a variable; the output is the same.
     let child = "PGM PARM(&A &B)
   DCL &A *CHAR 5
   DCL &B *DEC (3 0)
-  SNDPGMMSG MSG('child got' *BCAT %TRIM(&A) *BCAT %CHAR(&B * 2))
+  DCL &B2 *DEC (3 0)
+  CHGVAR &B2 (&B * 2)
+  SNDPGMMSG MSG('child got' *BCAT %TRIM(&A) *BCAT %CHAR(&B2))
 ENDPGM";
     // 1+2+4+5 = 12 (3 skipped, stops at 6); until: 10; pairs (i,j) with
     // j in 3,1: 13 11 23 21 33 31; child doubles 9.
@@ -3099,6 +3104,49 @@ ENDPGM";
         ["already there", "found CLMADE"],
         "CPF2111 monitored at command level"
     );
+}
+
+/// CL: %CHAR of a *DEC and an *INT variable, padded; CHGVAR of a *DEC
+/// into a *CHAR variable too short for its text is an error a MONMSG
+/// catches; %CHAR of an expression does not compile (CPD0058: %CHAR takes
+/// one argument, a variable).
+/// Source: golden capture tools/golden/native234 n234_cl (PUB400, IBM i
+/// 7.5, 2026-11-27): `[-12.50   ][42         ]`, `CHGVAR refused`; and its
+/// first run's listing (target/ibmi/golden/n234_crt_cl_expr.txt): CPD0058
+/// for `%CHAR(&D * 2)`.
+#[tokio::test]
+async fn cl_char_of_variables_and_chgvar_into_a_short_character_variable() {
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let pgm = "PGM
+  DCL VAR(&D) TYPE(*DEC) LEN(7 2) VALUE(-12.5)
+  DCL VAR(&I) TYPE(*INT) LEN(4) VALUE(42)
+  DCL VAR(&S) TYPE(*CHAR) LEN(4)
+  DCL VAR(&M) TYPE(*CHAR) LEN(80)
+  CHGVAR VAR(&M) VALUE('[' *CAT %CHAR(&D) *CAT '][' *CAT %CHAR(&I) *CAT ']')
+  SNDPGMMSG MSG(&M)
+  CHGVAR VAR(&S) VALUE(&D)
+  MONMSG MSGID(CPF0000) EXEC(DO)
+    SNDPGMMSG MSG('CHGVAR refused')
+    GOTO END
+  ENDDO
+  SNDPGMMSG MSG('S=[' *CAT &S *CAT ']')
+END:
+ENDPGM";
+    let m = cl_job_run(&client, &url, &lib, &[("CLCHR", pgm)], "CALL CLCHR")
+        .await
+        .unwrap();
+    assert_eq!(m, ["[-12.50   ][42         ]", "CHGVAR refused"]);
+    let expr = "PGM
+  DCL VAR(&D) TYPE(*DEC) LEN(7 2) VALUE(-12.5)
+  DCL VAR(&M) TYPE(*CHAR) LEN(80)
+  CHGVAR VAR(&M) VALUE(%CHAR(&D * 2))
+ENDPGM";
+    let e = as4tainr_core::clpgm::compile_in(&client, std::slice::from_ref(&lib), "CLCHRX", expr)
+        .await
+        .err()
+        .map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("CPD0058")), "{e:?}");
 }
 
 /// MONMSG (IBM CL reference): a command-level MONMSG is tried before the

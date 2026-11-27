@@ -767,11 +767,20 @@ impl ExprParser {
                 // These take any expression first (more arguments may
                 // follow).
                 if [
-                    "%CHAR", "%TRIM", "%TRIML", "%TRIMR", "%DEC", "%INT", "%UPPER", "%LOWER",
+                    "%TRIM", "%TRIML", "%TRIMR", "%DEC", "%INT", "%UPPER", "%LOWER",
                 ]
                 .contains(&name.as_str())
                 {
                     args.push(self.expr(0)?);
+                }
+                // %CHAR takes one operand: `%CHAR(&D * 2)` is CPD0058 at
+                // CRTBNDCL (tools/golden/native234, PUB400, IBM i 7.5,
+                // 2026-11-27).
+                if name == "%CHAR" {
+                    args.push(self.unary_or_paren()?);
+                    if self.peek() != Some(&ET::Close) {
+                        bail!("CPD0058: %CHAR takes one argument.");
+                    }
                 }
                 loop {
                     if self.peek() == Some(&ET::Close) {
@@ -1131,11 +1140,15 @@ fn assign(name: &str, var: &mut Var, v: Value) -> Result<()> {
                     } else {
                         t
                     };
-                    if neg {
-                        format!("-{t}")
-                    } else {
-                        t
+                    let t = if neg { format!("-{t}") } else { t };
+                    // Longer than the variable: an escape message, the
+                    // variable unchanged (tools/golden/native235 n235_cl,
+                    // PUB400, IBM i 7.5, 2026-11-27: -12.5 of a *DEC (7 2)
+                    // into a *CHAR 4 is CPF0819).
+                    if t.chars().count() > n {
+                        bail!("CPF0819: The value {t} does not fit in {name}, a character variable of length {n}.");
                     }
+                    t
                 }
                 other => other.as_char()?,
             };
