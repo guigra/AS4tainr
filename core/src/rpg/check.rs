@@ -1073,7 +1073,8 @@ fn self_likerec(defs: &[super::ast::Def], text: &str, diags: &mut Vec<Diag>) -> 
     out
 }
 
-/// RNF7078, severity 30: the search argument of CHAIN or SETLL, one
+/// RNF7078, severity 30: the search argument of CHAIN, SETLL, SETGT,
+/// READE, READPE or DELETE, one
 /// value (not a key list or a KLIST), whose length is not that of the
 /// file's first key field: a numeric literal, named constant or field with
 /// another number of digits, a character one with another number of
@@ -1081,9 +1082,13 @@ fn self_likerec(defs: &[super::ast::Def], text: &str, diags: &mut Vec<Diag>) -> 
 /// zoned 3,0 key `setll 001` compiles, `setll 1`, `setll 0001`, `chain 1`,
 /// a 1-digit constant, a packed(5:0) field and fixed-form factor 1 `1` do
 /// not; with a 5-character key `'ABCDE'` compiles, `'AB'` and `'ABCDEF'` do
-/// not). A literal's length is as written, so it is read from the source
-/// line. Only those cases are checked: a key list, an expression, other
-/// operations, other types and different decimal places are left alone.
+/// not). SETGT, READE, READPE and DELETE are checked the same way
+/// (tools/golden/native230 n230_crt_kset, n230_crt_krde, n230_crt_krpe and
+/// n230_crt_kdel, PUB400, IBM i 7.5, 2026-11-27: `setgt 1`, `reade 1`,
+/// `readpe 1` and `delete 1` with the zoned 3,0 key do not compile). A
+/// literal's length is as written, so it is read from the source line.
+/// Only those cases are checked: a key list, an expression, other types
+/// and different decimal places are left alone.
 fn key_lengths(src: &Source, prog: &Program, text: &str) -> Vec<Diag> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
@@ -1102,6 +1107,10 @@ fn key_lengths(src: &Source, prog: &Program, text: &str) -> Vec<Diag> {
             let opname = match op {
                 FileOp::Chain => "CHAIN",
                 FileOp::SetLL => "SETLL",
+                FileOp::SetGT => "SETGT",
+                FileOp::ReadE => "READE",
+                FileOp::ReadPE => "READPE",
+                FileOp::Delete => "DELETE",
                 _ => continue,
             };
             let [arg] = key.as_slice() else { continue };

@@ -6976,6 +6976,27 @@ async fn a_search_argument_of_another_length_than_the_key_does_not_compile() {
     }
 }
 
+/// RNF7078 for SETGT, READE, READPE and DELETE too: a one-value search
+/// argument of another length than the first key field does not compile.
+/// Source: golden captures tools/golden/native230 n230_crt_kset,
+/// n230_crt_krde, n230_crt_krpe and n230_crt_kdel (PUB400, IBM i 7.5,
+/// 2026-11-27): `setgt 1`, `reade 1`, `readpe 1` and `delete 1` of a file
+/// keyed on a zoned 3,0 field each end in RNF7078 (severity 30) and
+/// RNS9308. CUSTMAST's key CUSNO is packed 5,0 here.
+#[tokio::test]
+async fn key_length_of_setgt_reade_readpe_and_delete() {
+    let _ = require_db!();
+    for op in ["setgt", "reade", "readpe", "delete"] {
+        let name = format!("KL{}", op.to_ascii_uppercase());
+        let src = format!(
+            "**FREE\nctl-opt dftactgrp(*no);\ndcl-f custmast keyed usage(*update:*delete);\n{op} 1 custmast;\n*inlr = *on;\n"
+        );
+        let (e, listing) = compiled_with_files(&name, &src, &[]).await;
+        assert!(e.contains("RNS9308"), "{name}: {e}");
+        assert!(listing.contains("*RNF7078 30"), "{name}: {listing}");
+    }
+}
+
 #[tokio::test]
 async fn rpg_overflow_and_fetch_overflow() {
     // ILE RPG Reference, "Overflow Routine" and "Fetch Overflow Routine":
