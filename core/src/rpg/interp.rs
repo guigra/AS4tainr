@@ -325,6 +325,9 @@ pub struct Machine<'a> {
     /// expression's arithmetic is evaluated (0 otherwise): they count in
     /// the most digits of an intermediate result (`max_digits`).
     prec_target: u32,
+    /// The module's global storage at the end of *INZSR: what RESET
+    /// restores a global field to (None before, or with no *INZSR).
+    reset_image: Option<Vec<Vec<u8>>>,
     bufs: super::mem::Mem,
     /// The number in pointers to this module's global storage: its
     /// activation's (a service program module's), else this run's.
@@ -549,6 +552,7 @@ impl<'a> Machine<'a> {
         Machine {
             prog,
             prec_target: 0,
+            reset_image: None,
             bufs: {
                 let mut m = super::mem::Mem::new(storage.unwrap_or_else(|| prog.globals.clone()));
                 m.scratch(Self::largest_based(prog));
@@ -6745,7 +6749,14 @@ impl<'a> Machine<'a> {
                 .and_then(|f| f.proc.frame.get(tbuf))
                 .cloned()
         } else {
-            self.prog.globals.get(tbuf).cloned()
+            // The value at the end of initialization, *INZSR included
+            // (ILE RPG Reference, RESET; tools/golden/native234 n234_rst,
+            // PUB400, IBM i 7.5, 2026-11-27).
+            self.reset_image
+                .as_ref()
+                .and_then(|g| g.get(tbuf))
+                .or_else(|| self.prog.globals.get(tbuf))
+                .cloned()
         };
         let Some(image) = image.filter(|b| off + len <= b.len()) else {
             return Ok(false);
@@ -6760,6 +6771,13 @@ impl<'a> Machine<'a> {
         }
         self.bufs[buf][at..at + len].copy_from_slice(&image[off..off + len]);
         Ok(true)
+    }
+
+    /// Keep the global storage as it is now, the end of *INZSR: RESET's
+    /// values from here on.
+    pub(super) fn keep_reset_image(&mut self) {
+        let n = self.prog.globals.len().min(self.bufs.len());
+        self.reset_image = Some((0..n).map(|i| self.bufs[i].clone()).collect());
     }
 
     /// CLEAR of a data structure: each subfield to its type's initial

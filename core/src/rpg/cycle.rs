@@ -414,6 +414,8 @@ impl Machine<'_> {
                 if let Some(inz) = prog.routines.subroutines.get("*INZSR") {
                     self.routine = "*INZSR".into();
                     self.run_code(inz)?;
+                    // RESET restores what the initialization left.
+                    self.keep_reset_image();
                 }
                 self.routine = "*DETL".into();
                 self.set_ind("1P", true);

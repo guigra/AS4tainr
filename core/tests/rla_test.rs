@@ -14149,6 +14149,77 @@ end-proc;
     assert_eq!(r.messages, ["40 Bob  7 3", "0", "3"]);
 }
 
+/// RESET restores a field to its value at the end of the program's
+/// initialization, *INZSR included: a field *INZSR assigns gets that
+/// value back, one with no INZ its default, a procedure's local field its
+/// INZ.
+/// Source: golden capture tools/golden/native234 n234_rst (PUB400, IBM i
+/// 7.5, 2026-11-27): `R1 2|inzsr|0|ddd|3`, `R2 ddd|3`, `R3 4`.
+#[tokio::test]
+async fn reset_restores_the_values_at_the_end_of_inzsr() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-s a packed(5:0) inz(1);
+dcl-s b char(5) inz('init');
+dcl-s c packed(5:0);
+dcl-ds d;
+  d1 char(3) inz('ddd');
+  d2 packed(3:0);
+end-ds;
+dcl-s line varchar(200);
+a = 7;
+b = 'chg';
+c = 9;
+d1 = 'xyz';
+d2 = 5;
+reset a;
+reset b;
+reset c;
+reset d;
+line = %char(a) + '|' + %trimr(b) + '|' + %char(c) + '|' + d1 + '|' + %char(d2);
+dsply ('R1 ' + line);
+d1 = 'qqq';
+d2 = 8;
+reset d;
+dsply ('R2 ' + d1 + '|' + %char(d2));
+dsply ('R3 ' + local());
+*inlr = *on;
+
+begsr *inzsr;
+  a = 2;
+  b = 'inzsr';
+  d2 = 3;
+endsr;
+
+dcl-proc local;
+  dcl-pi *n varchar(40);
+  end-pi;
+  dcl-s l packed(3:0) inz(4);
+  l = 6;
+  reset l;
+  return %char(l);
+end-proc;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "RSTINZ".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(r.messages, ["R1 2|inzsr|0|ddd|3", "R2 ddd|3", "R3 4"]);
+}
+
 /// ILE C system() returns 1 when the command fails and puts the
 /// exception's message ID into the runtime's exported _EXCP_MSGID (ILE
 /// C/C++ Runtime Library Functions, system()); 0 when it runs.
