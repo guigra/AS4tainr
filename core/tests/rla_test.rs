@@ -14650,7 +14650,76 @@ endmon;
     .await
     .unwrap();
     assert!(r.error.is_none(), "{:?}", r.error);
-    assert_eq!(r.messages, ["abc|3", "abcde|", "error"]);
+    // Upstream expected "abcde|" (the old characters back). IBM i gives
+    // blanks: "the characters in the field between the old length and the
+    // new length are set to blanks" (IBM Docs, "%LEN Used to Set the
+    // Length of Variable-Length Fields", IBM i 7.5,
+    // https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/lenleft.htm, read
+    // 2026-11-27; golden capture tools/golden/native102 n102_lenset, PUB400,
+    // IBM i 7.5, 2026-11-19: `[abc][abc  ]`).
+    assert_eq!(r.messages, ["abc|3", "abc  |", "error"]);
+}
+
+// %LEN as the target of an assignment: a longer length gives blanks, not
+// the old characters; a length past the maximum is status 00115.
+// Source: golden capture tools/golden/native102 n102_lenset (PUB400, IBM i
+// 7.5, 2026-11-19): `[abc][abc  ][]0 E 115 x`.
+// Source: IBM Docs, "%LEN Used to Set the Length of Variable-Length
+// Fields", IBM i 7.5, https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/lenleft.htm,
+// read 2026-11-27 (the blanks; for UCS-2 the length counts double bytes).
+#[tokio::test]
+async fn len_as_a_target_blanks_the_new_positions() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-s v varchar(8) inz('abcdef');
+dcl-s u varucs2(6) inz(%ucs2('pqrs'));
+dcl-s line varchar(80);
+%len(v) = 3;
+line = '[' + v + ']';
+%len(v) = %len(v) + 2;
+line += '[' + v + ']';
+%len(v) = 0;
+line += '[' + v + ']' + %char(%len(v));
+monitor;
+  %len(v) = 9;
+  line += ' D';
+on-error;
+  line += ' E ' + %char(%status);
+endmon;
+line += ' ' + local();
+dsply line;
+%len(u) = 1;
+%len(u) = 3;
+line = '[' + %char(u) + ']';
+dsply line;
+*inlr = *on;
+
+dcl-proc local;
+  dcl-pi *n varchar(10);
+  end-pi;
+  dcl-s w varchar(6) inz('xyz');
+  %len(w) = 1;
+  return w;
+end-proc;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "LENSET".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(r.messages, ["[abc][abc  ][]0 E 115 x", "[p  ]"]);
 }
 
 /// QMHSNDPM to the call stack entry two above the sender, then QMHRCVPM

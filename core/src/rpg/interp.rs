@@ -1952,22 +1952,37 @@ impl<'a> Machine<'a> {
                     self.set_ind(&format!("{n:02}"), on);
                 }
             }
-            // %LEN(varying) = n: its current length (ILE RPG Reference,
-            // %LEN used for its result: the characters past the old
-            // length are what the storage has).
+            // %LEN(varying) = n: its current length. "If the set length
+            // is greater than the current length, the characters in the
+            // field between the old length and the new length are set to
+            // blanks" (ILE RPG Reference, "%LEN Used to Set the Length of
+            // Variable-Length Fields", IBM i 7.5,
+            // https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/lenleft.htm);
+            // a length past the maximum is status 00115 (tools/golden/
+            // native102 n102_lenset, PUB400, IBM i 7.5, 2026-11-19).
             Expr::Bif(b, args) if b == "LEN" && args.len() == 1 => {
                 let l = self.loc_of(&args[0])?;
-                let max = match l.dtype {
-                    DType::Varchar(n) | DType::VarUcs2(n) => i128::from(n),
+                let (max, blank): (i128, &[u8]) = match l.dtype {
+                    DType::Varchar(n) => (i128::from(n), &[data::BLANK]),
+                    DType::VarUcs2(n) => (i128::from(n), &[0x00, 0x20]),
                     _ => {
                         bail!("%LEN as the target of an assignment needs a varying-length variable")
                     }
                 };
                 let n = val.num()?.to_i128()?;
                 if !(0..=max).contains(&n) {
-                    bail!("RNQ0100: The length {n} is out of range (0 to {max}) for the varying-length variable.");
+                    bail!("RNQ0115: The length {n} is out of range (0 to {max}) for the varying-length variable.");
                 }
-                self.bufs[l.buf][l.off..l.off + 2].copy_from_slice(&(n as u16).to_be_bytes());
+                let buf = &mut self.bufs[l.buf];
+                let old = usize::from(u16::from_be_bytes([buf[l.off], buf[l.off + 1]]));
+                let n = n as usize;
+                if n > old {
+                    let w = blank.len();
+                    for c in buf[l.off + 2 + old * w..l.off + 2 + n * w].chunks_mut(w) {
+                        c.copy_from_slice(blank);
+                    }
+                }
+                buf[l.off..l.off + 2].copy_from_slice(&(n as u16).to_be_bytes());
             }
             Expr::Bif(b, args) if b == "ELEM" => {
                 // %ELEM(array) = n: the elements in use of a varying-
