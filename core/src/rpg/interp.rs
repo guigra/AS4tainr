@@ -8048,6 +8048,17 @@ impl<'a> Machine<'a> {
         if !pi.ptr_inz.is_empty() {
             self.ptr_inz(&pi.ptr_inz)?;
         }
+        if !pi.user_inz.is_empty() {
+            let user = Value::str(&self.io.user);
+            for f in &pi.user_inz {
+                self.assign(
+                    &Expr::name(f),
+                    &user,
+                    Fit::Truncate { half_adjust: false },
+                    false,
+                )?;
+            }
+        }
         let opened = self.open_local_files(pi);
         let mut r = (|| -> Result<Option<Value>> {
             opened?;

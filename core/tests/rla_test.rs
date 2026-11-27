@@ -15575,6 +15575,56 @@ end-proc;
     assert_eq!(r.messages, ["1711", "111", "11"]);
 }
 
+/// Edit codes and %EDITC under CTL-OPT DECEDIT(','): a decimal comma and a
+/// period between thousands; and INZ(*SYS), INZ(*JOB) and INZ(*USER) on a
+/// procedure's local fields.
+/// Source: golden capture tools/golden/native234 n234_dat (PUB400, IBM i
+/// 7.5, 2026-11-27): `E     1.234,56-|    1.234,56|   1234,56-|-1234,56`,
+/// and `L <today> <today> <user>`.
+#[tokio::test]
+async fn decedit_edit_codes_and_local_inz_special_values() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**free
+ctl-opt dftactgrp(*no) decedit(',');
+dcl-s amt packed(9:2) inz(-1234.56);
+dsply ('E ' + %editc(amt : 'J') + '|' + %editc(amt : '1') + '|' + %editc(amt : 'L') + '|' + %char(amt));
+dsply ('L ' + local());
+*inlr = *on;
+
+dcl-proc local;
+  dcl-pi *n varchar(80);
+  end-pi;
+  dcl-s s date inz(*sys);
+  dcl-s j date inz(*job);
+  dcl-s u char(10) inz(*user);
+  return %char(s = %date()) + ' ' + %char(j = %date()) + ' ' + %trimr(u);
+end-proc;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "DECEDT".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "E     1.234,56-|    1.234,56|   1234,56-|-1234,56",
+            "L 1 1 QSECOFR"
+        ]
+    );
+}
+
 /// An indicator is character data of length 1 (ILE RPG Reference,
 /// "Indicator Data Type"), so + of two indicators concatenates them.
 #[tokio::test]

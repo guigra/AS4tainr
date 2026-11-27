@@ -267,6 +267,10 @@ pub struct ProcInfo {
     pub based: HashMap<usize, String>,
     /// Local pointers with INZ(%ADDR(x)): set at each call.
     pub ptr_inz: Vec<(String, Expr)>,
+    /// Local fields with INZ(*USER): the job's user profile, set at each
+    /// call (tools/golden/native234 n234_dat, PUB400, IBM i 7.5,
+    /// 2026-11-27).
+    pub user_inz: Vec<String>,
     /// Prototypes declared in the procedure: its own, before the
     /// module's (two procedures may each declare a `callback` prototype
     /// of their own).
@@ -1642,13 +1646,29 @@ impl Binder<'_> {
                 .filter(|a| a.trim().eq_ignore_ascii_case("*USER"))
             {
                 // INZ(*USER) (ILE RPG Reference, INZ): the name of the
-                // job's user profile, known when the program runs.
+                // job's user profile, known when the program runs (for a
+                // procedure's local field, at each call).
                 let _ = a;
-                if self.local {
-                    bail!("INZ(*USER) on a local variable of a procedure is not supported yet");
-                }
                 self.user_inz.push(name.to_string());
                 return Ok(());
+            }
+            // INZ(*SYS) of a date, time or timestamp, INZ(*JOB) of a date
+            // (ILE RPG Reference, INZ): the system's or job's date when the
+            // program starts, or at each call for a procedure's local field
+            // (tools/golden/native234 n234_dat, PUB400, IBM i 7.5,
+            // 2026-11-27). Set as a pointer's INZ(%ADDR) is.
+            if let Some(a) = k.args.first().map(|a| a.trim().to_ascii_uppercase()) {
+                if a == "*SYS" || a == "*JOB" {
+                    let e = match (&d.dtype, a.as_str()) {
+                        (Some(DType::Date(_)), "*SYS") => "%DATE()",
+                        (Some(DType::Date(_)), _) => "%DATE(*JOB)",
+                        (Some(DType::Time(_)), "*SYS") => "%TIME()",
+                        (Some(DType::Timestamp(_)), "*SYS") => "%TIMESTAMP()",
+                        _ => bail!("INZ({a}) of {name}: a date, time or timestamp field is needed"),
+                    };
+                    self.ptr_inz.push((name.to_string(), e.to_string()));
+                    return Ok(());
+                }
             }
             // A pointer's INZ(%ADDR(x)) or INZ(%PADDR(x)) (ILE RPG
             // Reference, INZ: a pointer can be initialized with %ADDR or
@@ -2942,6 +2962,7 @@ pub fn bind(
                     .iter()
                     .map(|(n, e)| Ok((n.clone(), expr::parse(e)?)))
                     .collect::<Result<Vec<_>>>()?,
+                user_inz: pb.user_inz,
                 protos: local_protos,
             },
         );
