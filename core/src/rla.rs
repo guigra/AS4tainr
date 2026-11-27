@@ -56,6 +56,41 @@ enum Position {
     AtRecord { keys: Vec<String>, rrn: i64 },
 }
 
+/// The read operations `OpenFile::read_locked` does: READ, READP, READE
+/// and READPE (with their search argument), and CHAIN.
+#[derive(Debug, Clone, Copy)]
+pub enum ReadOp<'k> {
+    Read,
+    ReadP,
+    ReadE(Option<&'k [String]>),
+    ReadPE(Option<&'k [String]>),
+    Chain(&'k [String]),
+}
+
+/// The most records deleted by other jobs, one after another, that one
+/// read goes past before it gives up.
+pub const MAX_VANISHED: usize = 10_000;
+
+/// A record read, then gone when it came to be locked: another job deleted
+/// it in between (CPF5013).
+#[derive(Debug)]
+pub struct Vanished {
+    pub rrn: i64,
+    pub file: String,
+}
+
+impl std::fmt::Display for Vanished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CPF5013: Record {} in file {} was deleted by another job.",
+            self.rrn, self.file
+        )
+    }
+}
+
+impl std::error::Error for Vanished {}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ReadResult {
     /// %FOUND for CHAIN; for reads, true when a record was returned.
@@ -272,14 +307,52 @@ impl OpenFile {
                     .execute(RECORD_UNLOCK_SQL, &[&self.lock_name, &rrn])
                     .await?;
                 self.current_rrn = None;
-                bail!(
-                    "CPF5013: Record {rrn} in file {} was deleted by another job.",
-                    self.lock_name
-                );
+                return Err(anyhow::Error::new(Vanished {
+                    rrn,
+                    file: self.lock_name.clone(),
+                }));
             }
         }
         self.locked = Some(rrn);
         Ok(r)
+    }
+
+    /// A read of an update file, then its record locked (lock_after_read).
+    /// A record another job deletes between the two is not there any more:
+    /// a READ, READP, READE or READPE goes on to the next record and a
+    /// CHAIN finds none, as they do when the record was deleted before the
+    /// read began, so a read that races a delete ends as one or the other
+    /// order of the two would. It used to end the program with CPF5013.
+    /// Gives up, with CPF5013, after `MAX_VANISHED` such records in a row.
+    /// (No IBM i capture of the race yet: it needs two jobs timed on one
+    /// record.)
+    pub async fn read_locked(
+        &mut self,
+        client: &Client,
+        op: ReadOp<'_>,
+        lock: bool,
+        job_number: Option<i64>,
+    ) -> Result<ReadResult> {
+        let mut last = None;
+        for _ in 0..MAX_VANISHED {
+            let r = match op {
+                ReadOp::Read => self.read(client).await?,
+                ReadOp::ReadP => self.read_previous(client).await?,
+                ReadOp::ReadE(k) => self.read_equal(client, k).await?,
+                ReadOp::ReadPE(k) => self.read_previous_equal(client, k).await?,
+                ReadOp::Chain(k) => self.chain(client, k).await?,
+            };
+            match self.lock_after_read(client, r, lock, job_number).await {
+                Err(e) if e.downcast_ref::<Vanished>().is_some() => {
+                    if matches!(op, ReadOp::Chain(_)) {
+                        return Ok(ReadResult::none());
+                    }
+                    last = Some(e);
+                }
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("CPF5013: records deleted by another job")))
     }
 
     /// Release the record lock this open file holds (UPDATE, DELETE,

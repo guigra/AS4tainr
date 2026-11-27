@@ -273,6 +273,66 @@ async fn update_and_delete_act_on_the_last_record_read() {
     assert!(!f.chain(&client, &k(&["3"])).await.unwrap().found);
 }
 
+/// A READ of an update file whose next record another job deletes while
+/// the read waits for its lock goes on to the record after it, and a CHAIN
+/// of it finds none: what each gives when the record was deleted before
+/// (as4tainr's own reads; no IBM i capture of the race yet). The read
+/// used to end in CPF5013, which a load test of many jobs on one file hit
+/// (scripts/native-load.sh, 2026-11-27).
+#[tokio::test]
+async fn a_read_skips_a_record_another_job_deletes_meanwhile() {
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let wait = std::time::Duration::from_millis(5000);
+    let a = runtime::connect_db(&url).await.unwrap();
+    runtime::job_session(&a, Some(&format!("000051/QSECOFR/V{lib}")), wait)
+        .await
+        .unwrap();
+    let b = runtime::connect_db(&url).await.unwrap();
+    runtime::job_session(&b, Some("000052/QSECOFR/OTHER"), wait)
+        .await
+        .unwrap();
+    async fn for_update(c: &Client, lib: &str) -> rla::OpenFile {
+        let f = catalog::resolve_file(c, &[lib.to_string()], "CUSTMAST")
+            .await
+            .unwrap();
+        let (l, pf) = catalog::physical_file_of(c, &f.library, &f.file.name)
+            .await
+            .unwrap();
+        rla::OpenFile::new(f).for_update(format!("{l}/{pf}"))
+    }
+    let mut fa = for_update(&a, &lib).await;
+    let mut fb = for_update(&b, &lib).await;
+    // A holds customer 2; B reads customer 1, then its READ of customer 2
+    // waits for A's lock.
+    let r = fa.chain(&a, &k(&["2"])).await.unwrap();
+    assert!(fa.lock_after_read(&a, r, true, None).await.unwrap().found);
+    fb.setll(&b, &[]).await.unwrap();
+    let r = fb
+        .read_locked(&b, rla::ReadOp::Read, true, None)
+        .await
+        .unwrap();
+    assert_eq!(field(&r, "CUSNO"), "1");
+    let waiting = tokio::spawn(async move {
+        let r = fb.read_locked(&b, rla::ReadOp::Read, true, None).await;
+        (fb, b, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // A deletes customer 2 (and so releases it): B goes on to customer 3.
+    fa.delete(&a).await.unwrap();
+    fa.release(&a).await.unwrap();
+    let (mut fb, b, r) = waiting.await.unwrap();
+    let r = r.unwrap();
+    assert_eq!(field(&r, "CUSNO"), "3");
+    // A CHAIN of the deleted customer finds none.
+    fb.release(&b).await.unwrap();
+    let r = fb
+        .read_locked(&b, rla::ReadOp::Chain(&k(&["2"])), true, None)
+        .await
+        .unwrap();
+    assert!(!r.found);
+}
+
 #[tokio::test]
 async fn unique_file_rejects_duplicate_key_and_numeric_overflow() {
     let url = require_db!();

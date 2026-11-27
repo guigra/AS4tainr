@@ -2602,18 +2602,17 @@ impl<'a> Machine<'a> {
                         rrn: None,
                     })
                 }
-                FileOp::Chain => {
-                    let r = rt.block_on(f.chain(client, keys.as_deref().unwrap_or(&[])))?;
-                    Some(rt.block_on(f.lock_after_read(client, r, lock, job))?)
-                }
-                FileOp::Read | FileOp::ReadP | FileOp::ReadE | FileOp::ReadPE => {
-                    let r = match op {
-                        FileOp::Read => rt.block_on(f.read(client))?,
-                        FileOp::ReadP => rt.block_on(f.read_previous(client))?,
-                        FileOp::ReadE => rt.block_on(f.read_equal(client, keys.as_deref()))?,
-                        _ => rt.block_on(f.read_previous_equal(client, keys.as_deref()))?,
+                FileOp::Chain | FileOp::Read | FileOp::ReadP | FileOp::ReadE | FileOp::ReadPE => {
+                    use crate::rla::ReadOp;
+                    let k = keys.as_deref();
+                    let rop = match op {
+                        FileOp::Chain => ReadOp::Chain(k.unwrap_or(&[])),
+                        FileOp::Read => ReadOp::Read,
+                        FileOp::ReadP => ReadOp::ReadP,
+                        FileOp::ReadE => ReadOp::ReadE(k),
+                        _ => ReadOp::ReadPE(k),
                     };
-                    Some(rt.block_on(f.lock_after_read(client, r, lock, job))?)
+                    Some(rt.block_on(f.read_locked(client, rop, lock, job))?)
                 }
                 FileOp::Unlock => {
                     rt.block_on(f.release(client))?;

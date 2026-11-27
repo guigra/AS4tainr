@@ -324,8 +324,7 @@ impl Machine<'_> {
                 self.prog.files[i].decl.name
             )
         })?;
-        let r = rt.block_on(f.read(client))?;
-        let r = rt.block_on(f.lock_after_read(client, r, lock, job))?;
+        let r = rt.block_on(f.read_locked(client, crate::rla::ReadOp::Read, lock, job))?;
         match r.record {
             Some(rec) => self.ahead[i] = Some(Ahead { record: rec }),
             None => self.cycle_eof[i] = true,
