@@ -9919,7 +9919,11 @@ mod tests {
         assert_eq!(ew("500.00", 6, 2, "$  ,  *.  "), "$***500.00");
         // Floating currency symbol: just left of the first digit.
         assert_eq!(ew(".05", 6, 2, "  ,  $0.  "), "      $.05");
-        assert_eq!(ew("1000.00", 6, 2, "  ,  $0.  "), " $1,000.00");
+        // Upstream expected " $1,000.00". IBM i gives "  $1000.00": the $
+        // takes the digit position before the 0, so the first digit
+        // position takes none and the comma is not reached (golden capture
+        // tools/golden/native39 n39_a, PUB400, IBM i 7.5, 2026-11-14).
+        assert_eq!(ew("1000.00", 6, 2, "  ,  $0.  "), "  $1000.00");
         // The ampersand is a blank.
         assert_eq!(ew("12", 2, 0, "  &DOLLARS"), "12 DOLLARS");
     }
