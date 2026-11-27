@@ -442,6 +442,9 @@ impl<'a> Machine<'a> {
         self.ds_bin4(&ds, 283, len);
         match self.prog.files[i].decl.device.as_str() {
             // Database: the relative record number of the record.
+            // At the end of file it keeps the last record's (tools/golden/
+            // native139 n139_infds, PUB400, IBM i 7.5, 2026-11-20).
+            "DISK" if rrn.is_none() && st.eof => {}
             "DISK" => self.ds_bin4(&ds, 397, rrn.unwrap_or(0)),
             // Printer: the current line and page.
             "PRINTER" => {
@@ -634,7 +637,19 @@ impl<'a> Machine<'a> {
         }
         let st = &mut self.files[i].status;
         st.opcode = format!("{:<5}{}", opcode_name(op), if by_name { 'F' } else { 'R' });
-        st.record = record;
+        // A read of a database file that reaches the end of file read no
+        // record: the INFDS's record format (38-45) is blank (tools/golden/
+        // native139 n139_infds, PUB400, IBM i 7.5, 2026-11-20).
+        let eof_read = st.eof
+            && matches!(
+                op,
+                FileOp::Read | FileOp::ReadE | FileOp::ReadP | FileOp::ReadPE
+            );
+        st.record = if eof_read && self.prog.files[i].decl.device == "DISK" {
+            String::new()
+        } else {
+            record
+        };
         self.infds_update(i);
         r
     }

@@ -6465,6 +6465,82 @@ async fn rpg_status_data_structures_and_status_codes() {
     );
 }
 
+/// A database file's INFDS after a READ that reaches the end of file: the
+/// record format (38-45) is blank and the relative record number (397-400)
+/// keeps the last record's. The read count (247-250) is left out: IBM i
+/// counts blocked input (1 over the three READs), which as4tainr does not
+/// model.
+/// Source: golden capture tools/golden/native139 n139_infds (PUB400, IBM i
+/// 7.5, 2026-11-20): `GN120F  |10|0|READ F|REC120  |1|1`,
+/// `GN120F  |10|0|READ F|REC120  |1|2`, `GN120F  |11|11|READ F|        |1|2`.
+#[tokio::test]
+async fn infds_after_a_read_at_the_end_of_file() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (mut client, lib) = setup(&url).await;
+    let dds = "     A          R GN120F\n     A            N              9B 0\n     A            S              5A\n";
+    let pf = dds::parse_pf("GN120F", dds).unwrap();
+    catalog::create_physical_file(&mut client, &lib, &pf)
+        .await
+        .unwrap();
+    let load = r#"**free
+dcl-f gn120f usage(*output);
+n = 50;
+s = 'zz';
+write gn120f;
+n = 6;
+s = 'de';
+write gn120f;
+*inlr = *on;
+"#;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f gn120f usage(*input) infds(fb) rename(gn120f:rec120);
+dcl-ds fb;
+  fname char(8) pos(1);
+  opn char(1) pos(9);
+  eof char(1) pos(10);
+  sts zoned(5:0) pos(11);
+  opc char(6) pos(16);
+  rcd char(8) pos(38);
+  rrn int(10) pos(397);
+end-ds;
+read gn120f;
+dsply (fname + '|' + opn + eof + '|' + %char(sts) + '|' + opc + '|' + rcd + '|' + %char(rrn));
+read gn120f;
+dsply (fname + '|' + opn + eof + '|' + %char(sts) + '|' + opc + '|' + rcd + '|' + %char(rrn));
+read gn120f;
+dsply (fname + '|' + opn + eof + '|' + %char(sts) + '|' + opc + '|' + rcd + '|' + %char(rrn));
+*inlr = *on;
+"#;
+    for (name, text) in [("INFDSL", load), ("INFDSR", src)] {
+        let r = rpg::call(
+            &url,
+            vec![lib.clone()],
+            "QSECOFR".into(),
+            None,
+            None,
+            None,
+            name.into(),
+            text.into(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(r.error.is_none(), "{name}: {:?}", r.error);
+        if name == "INFDSR" {
+            assert_eq!(
+                r.messages,
+                [
+                    "GN120F  |10|0|READ F|REC120  |1",
+                    "GN120F  |10|0|READ F|REC120  |2",
+                    "GN120F  |11|11|READ F|        |2",
+                ]
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn rpg_pssr_infsr_and_return_points() {
     // ILE RPG Reference, "Program Exception/Error Subroutine" and "File
