@@ -6458,7 +6458,12 @@ async fn rpg_status_data_structures_and_status_codes() {
             "12 12",
             "CHAIN CUSTREC  1CUSTMAST",
             "0 4 58",
-            "11 1 3",
+            // The INFDS read count: upstream expected 3. IBM i counts only
+            // the records read: the CHAIN that finds none and the READ at
+            // the end are not counted, so 1 (golden capture tools/golden/
+            // native232 n232_cnt, PUB400, IBM i 7.5, 2026-11-27, the same
+            // operations: `C9 12:0 C2 0:1 SH 12:1 R 11:1`).
+            "11 1 1",
             "1 1021 1021",
             "divide 102 0 MCH1211",
         ]
@@ -6537,6 +6542,69 @@ dsply (fname + '|' + opn + eof + '|' + %char(sts) + '|' + opc + '|' + rcd + '|' 
                     "GN120F  |11|11|READ F|        |2",
                 ]
             );
+        }
+    }
+}
+
+/// The INFDS read count (247-250) of a file opened for update (no blocked
+/// input): a READ at the end of file is not counted (a CHAIN that finds no
+/// record is not either: rpg_status_data_structures_and_status_codes).
+/// Source: golden capture tools/golden/native230 n230_fbu (PUB400, IBM i
+/// 7.5, 2026-11-27): `1:1 2:2 2:2` (count:relative record number).
+#[tokio::test]
+async fn infds_read_count_leaves_out_the_read_at_the_end() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (mut client, lib) = setup(&url).await;
+    let dds = "     A          R GN120F\n     A            N              9B 0\n     A            S              5A\n";
+    let pf = dds::parse_pf("GN120F", dds).unwrap();
+    catalog::create_physical_file(&mut client, &lib, &pf)
+        .await
+        .unwrap();
+    let load = r#"**free
+dcl-f gn120f usage(*output);
+n = 50;
+s = 'zz';
+write gn120f;
+n = 6;
+s = 'de';
+write gn120f;
+*inlr = *on;
+"#;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f gn120f usage(*update) infds(fb) rename(gn120f:rec120);
+dcl-ds fb;
+  nrd int(10) pos(247);
+  rrn int(10) pos(397);
+end-ds;
+dcl-s line varchar(80);
+read gn120f;
+line = %char(nrd) + ':' + %char(rrn);
+read gn120f;
+line += ' ' + %char(nrd) + ':' + %char(rrn);
+read gn120f;
+line += ' ' + %char(nrd) + ':' + %char(rrn);
+dsply line;
+*inlr = *on;
+"#;
+    for (name, text) in [("FBUL", load), ("FBUR", src)] {
+        let r = rpg::call(
+            &url,
+            vec![lib.clone()],
+            "QSECOFR".into(),
+            None,
+            None,
+            None,
+            name.into(),
+            text.into(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(r.error.is_none(), "{name}: {:?}", r.error);
+        if name == "FBUR" {
+            assert_eq!(r.messages, ["1:1 2:2 2:2"]);
         }
     }
 }

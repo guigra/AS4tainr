@@ -602,6 +602,15 @@ impl<'a> Machine<'a> {
         };
         match op {
             FileOp::Write => self.files[i].writes += 1,
+            // A read that reaches the end of file, or a CHAIN that finds no
+            // record, reads none and is not counted (tools/golden/native230
+            // n230_fbu: an update file's count after two READs and the READ
+            // at the end is 1, 2, 2; native232 n232_cnt: CHAIN not found 0,
+            // CHAIN found 1, SETLL 1, READ at the end 1; PUB400, IBM i 7.5,
+            // 2026-11-27).
+            FileOp::Read | FileOp::ReadE | FileOp::ReadP | FileOp::ReadPE
+                if r.is_ok() && self.files[i].status.eof => {}
+            FileOp::Chain if r.is_ok() && !self.files[i].status.found => {}
             FileOp::Read
             | FileOp::ReadE
             | FileOp::ReadP
