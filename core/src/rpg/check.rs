@@ -1092,6 +1092,7 @@ fn self_likerec(defs: &[super::ast::Def], text: &str, diags: &mut Vec<Diag>) -> 
 fn key_lengths(src: &Source, prog: &Program, text: &str) -> Vec<Diag> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
+    let mut checked_klists = std::collections::HashSet::new();
     let mut walk = |calcs: &[CalcLine], defs: &[super::ast::Def], proc: Option<&String>| {
         let syms = proc.and_then(|p| prog.procs.get(&p.to_ascii_uppercase()));
         for c in calcs {
@@ -1114,6 +1115,48 @@ fn key_lengths(src: &Source, prog: &Program, text: &str) -> Vec<Diag> {
                 _ => continue,
             };
             let [arg] = key.as_slice() else { continue };
+            // A KLIST: each KFLD as long as its key field, or RNF7073 at the
+            // KFLD (tools/golden/native230 n230_crt_kls, PUB400, IBM i 7.5,
+            // 2026-11-27: a 1-digit KFLD for a zoned 3,0 key field).
+            if let Expr::Name { parts, args: None } = arg {
+                let name = parts.join(".").to_ascii_uppercase();
+                let sym = syms
+                    .and_then(|p| p.syms.get(&name))
+                    .or_else(|| prog.syms.get(&name));
+                if let Some(Sym::Klist(list)) = sym {
+                    if checked_klists.insert(name.clone()) {
+                        for (n, kf) in list.iter().enumerate() {
+                            let Expr::Name { parts, args: None } = kf else {
+                                continue;
+                            };
+                            let fname = parts.join(".").to_ascii_uppercase();
+                            let have = match syms
+                                .and_then(|p| p.syms.get(&fname))
+                                .or_else(|| prog.syms.get(&fname))
+                            {
+                                Some(Sym::Var(v)) if v.dim == 0 => type_length(&v.dtype),
+                                _ => None,
+                            };
+                            let (Some(have), Some(want)) = (have, key_field(prog, file, n)) else {
+                                continue;
+                            };
+                            if have.0 == want.0 && have.2 == want.2 && have.1 != want.1 {
+                                out.push(Diag {
+                                    line: kfld_line(&lines, &name, n).unwrap_or(c.line),
+                                    id: "RNF7073".into(),
+                                    sev: 30,
+                                    text: format!(
+                                        "KFLD {fname} is {} long; its key field is {} long.",
+                                        have.1, want.1
+                                    ),
+                                    at: None,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let Some(want) = first_key(prog, file) else {
                 continue;
             };
@@ -1177,6 +1220,12 @@ fn type_length(t: &DType) -> Option<(bool, u32, u32)> {
 /// The first key field of an externally described DISK file (by file or
 /// record format name), as `type_length` gives it.
 fn first_key(prog: &Program, file: &str) -> Option<(bool, u32, u32)> {
+    key_field(prog, file, 0)
+}
+
+/// The key field number `n` (from 0) of an externally described DISK file,
+/// as `type_length` gives it.
+fn key_field(prog: &Program, file: &str, n: usize) -> Option<(bool, u32, u32)> {
     let f = prog
         .files
         .iter()
@@ -1185,13 +1234,37 @@ fn first_key(prog: &Program, file: &str) -> Option<(bool, u32, u32)> {
     if f.program_described {
         return None;
     }
-    let k = fr.file.keys.first()?;
+    let k = fr.file.keys.get(n)?;
     let i = fr.file.fields.iter().position(|fd| &fd.name == k)?;
     let name = f.fields.get(i)?;
     match prog.syms.get(&name.to_ascii_uppercase())? {
         Sym::Var(v) => type_length(&v.dtype),
         _ => None,
     }
+}
+
+/// The source line (from 1) of KLIST `name`'s KFLD number `n` (from 0), in
+/// fixed form: the KFLD lines after the KLIST line.
+fn kfld_line(lines: &[&str], name: &str, n: usize) -> Option<usize> {
+    let field = |l: &str, a: usize, b: usize| -> String {
+        l.chars()
+            .skip(a)
+            .take(b - a)
+            .collect::<String>()
+            .trim()
+            .to_ascii_uppercase()
+    };
+    let start = lines
+        .iter()
+        .position(|l| field(l, 25, 35) == "KLIST" && field(l, 11, 25) == name)?;
+    lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .take_while(|(_, l)| field(l, 25, 35) == "KFLD" || l.trim_start().starts_with('*'))
+        .filter(|(_, l)| field(l, 25, 35) == "KFLD")
+        .nth(n)
+        .map(|(i, _)| i + 1)
 }
 
 /// The search argument as written on the operation's source line: free

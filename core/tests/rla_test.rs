@@ -6997,6 +6997,20 @@ async fn key_length_of_setgt_reade_readpe_and_delete() {
     }
 }
 
+/// A KLIST whose KFLD is not as long as its key field does not compile:
+/// RNF7073, severity 30, on the KFLD.
+/// Source: golden capture tools/golden/native230 n230_crt_kls (PUB400, IBM
+/// i 7.5, 2026-11-27): a 1-digit zoned KFLD for a zoned 3,0 key field ends
+/// in RNF7073 and RNS9308. CUSTMAST's key CUSNO is packed 5,0 here.
+#[tokio::test]
+async fn a_klist_field_of_another_length_than_its_key_does_not_compile() {
+    let _ = require_db!();
+    let src = "     FCUSTMAST  IF   E           K DISK\n     D K1              S              1S 0 INZ(1)\n     C     KEY           KLIST\n     C                   KFLD                    K1\n     C     KEY           CHAIN     CUSTMAST\n     C                   EVAL      *INLR = *ON\n";
+    let (e, listing) = compiled_with_files("KLKLS", src, &[]).await;
+    assert!(e.contains("RNS9308"), "{e}");
+    assert!(listing.contains("*RNF7073 30"), "{listing}");
+}
+
 #[tokio::test]
 async fn rpg_overflow_and_fetch_overflow() {
     // ILE RPG Reference, "Overflow Routine" and "Fetch Overflow Routine":
