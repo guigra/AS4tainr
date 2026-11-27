@@ -16472,6 +16472,106 @@ dsply (%trim(b.name) + ' ' + %char(b.age) + ' ' + %char(b.code) + ' ' + b.where.
     assert_eq!(r.messages, ["Alice 30 7 Paris     75001 T1T2 O"]);
 }
 
+/// The most digits of an intermediate result: 30 when no operand and no
+/// EVAL target has more, 31 when the longest has 31, 63 when it has more.
+/// Each value is IBM i's.
+/// Source: golden captures tools/golden/native230 n230_prc and native231
+/// n231_prc (PUB400, IBM i 7.5, 2026-11-27).
+#[tokio::test]
+async fn intermediate_results_have_30_31_or_63_digits() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-s a29 packed(29:0) inz(1);
+dcl-s a30 packed(30:0) inz(1);
+dcl-s a31 packed(31:0) inz(1);
+dcl-s a32 packed(32:0) inz(1);
+dcl-s a40 packed(40:0) inz(1);
+dcl-s z28 zoned(28:0) inz(1);
+dcl-s q packed(2:2) inz(.99);
+dcl-s q5 packed(7:5) inz(.12345);
+dcl-s x packed(40:20) inz(12345678901234567890.12345678901234567890);
+dcl-s y packed(31:30) inz(1);
+dcl-s y32 packed(32:31) inz(1);
+dcl-s one packed(1:0) inz(1);
+dcl-s t31 packed(31:30);
+dcl-s t32 packed(32:31);
+dcl-s t40 packed(40:39);
+dcl-s t63 packed(63:62);
+dsply ('A1 ' + %char(a29 + q));
+dsply ('A2 ' + %char(a30 + q));
+dsply ('A3 ' + %char(a31 + q));
+dsply ('A4 ' + %char(z28 + q5));
+dsply ('P1 ' + %char(a32 + q));
+dsply ('M1 ' + %char(a29 * q));
+dsply ('D1 ' + %char(a29 / 3));
+dsply ('D3 ' + %char(a31 / 3));
+dsply ('D4 ' + %char(q / 3));
+dsply ('Q1 ' + %char(a32 / 3));
+dsply ('Q3 ' + %char(a40 / 3));
+dsply ('Q4 ' + %char(y32 / 3));
+dsply ('Q5 ' + %char(one / 3));
+dsply ('F3 ' + %char(x * x));
+dsply ('F5 ' + %char(y / 3));
+t31 = one / 3;
+dsply ('T2 ' + %char(t31));
+t32 = one / 3;
+dsply ('T3 ' + %char(t32));
+t40 = one / 3;
+dsply ('T4 ' + %char(t40));
+t63 = one / 3;
+dsply ('T6 ' + %char(t63));
+t63 = (one / 3) * 1;
+dsply ('T7 ' + %char(t63));
+t63 = y / 3;
+dsply ('T8 ' + %char(t63));
+*inlr = *on;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "PREC63".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    let t = |n: usize| ".".to_string() + &"3".repeat(n);
+    assert_eq!(
+        r.messages,
+        [
+            "A1 1".to_string(),
+            "A2 1".into(),
+            "A3 1".into(),
+            "A4 1.1".into(),
+            "P1 1.99".into(),
+            "M1 .9".into(),
+            "D1 .3".into(),
+            "D3 0".into(),
+            format!("D4 .33{}", "0".repeat(28)),
+            format!("Q1 {}", t(31)),
+            format!("Q3 {}", t(23)),
+            format!("Q4 {}", t(62)),
+            format!("Q5 {}", t(29)),
+            "F3 152415787532388367504953515625666819450.05334557625361987875019".into(),
+            format!("F5 {}", t(30)),
+            format!("T2 {}", t(30)),
+            format!("T3 {}", t(31)),
+            format!("T4 {}", t(39)),
+            format!("T6 {}", t(62)),
+            format!("T7 {}0", t(61)),
+            format!("T8 {}", t(62)),
+        ]
+    );
+}
+
 /// SQL features of IBM i applications (rpgle-repl's tables and code):
 /// - auditing columns GENERATED ALWAYS AS (DATA CHANGE OPERATION),
 ///   (SESSION_USER), (QSYS2.JOB_NAME) and FOR EACH ROW ON UPDATE AS ROW

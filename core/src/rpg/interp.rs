@@ -321,6 +321,10 @@ enum Flow {
 
 pub struct Machine<'a> {
     prog: &'a Program,
+    /// The digits of the numeric field an EVAL assigns to, while its
+    /// expression's arithmetic is evaluated (0 otherwise): they count in
+    /// the most digits of an intermediate result (`max_digits`).
+    prec_target: u32,
     bufs: super::mem::Mem,
     /// The number in pointers to this module's global storage: its
     /// activation's (a service program module's), else this run's.
@@ -544,6 +548,7 @@ impl<'a> Machine<'a> {
         let owner = super::mem::new_owner();
         Machine {
             prog,
+            prec_target: 0,
             bufs: {
                 let mut m = super::mem::Mem::new(storage.unwrap_or_else(|| prog.globals.clone()));
                 m.scratch(Self::largest_based(prog));
@@ -934,6 +939,28 @@ impl<'a> Machine<'a> {
     }
 
     pub fn eval(&mut self, ex: &Expr) -> Result<Value> {
+        // An EVAL's target counts only for the arithmetic of its
+        // expression, not inside a built-in function's or a call's
+        // arguments, or an index.
+        if self.prec_target != 0
+            && !matches!(
+                ex,
+                Expr::Bin(..)
+                    | Expr::Unary(..)
+                    | Expr::Num(_)
+                    | Expr::Name { args: None, .. }
+                    | Expr::Path { args: None, .. }
+            )
+        {
+            let t = std::mem::take(&mut self.prec_target);
+            let r = self.eval_node(ex);
+            self.prec_target = t;
+            return r;
+        }
+        self.eval_node(ex)
+    }
+
+    fn eval_node(&mut self, ex: &Expr) -> Result<Value> {
         Ok(match ex {
             Expr::Num(d) => Value::Num(*d),
             Expr::Str(s) | Expr::Hex(s) => Value::Char(s.clone()),
@@ -1217,9 +1244,9 @@ impl<'a> Machine<'a> {
     /// digits (PUB400, tools/golden/rpg-prec.txt: %CHAR(10 / 3) has 28
     /// decimals, %CHAR(100 / 3) 27, a 7,2 field / 3 25, an INT(10) / 3 20).
     /// Operands whose precision is not known count their own digits. Fewer
-    /// places when the quotient would not fit in as4tainr's 38 digits.
-    /// `wide`: the quotient is a comparison's operand, with M = 63 (up to
-    /// 62 decimal places).
+    /// places when the quotient would not fit in a Dec. The most digits are
+    /// `max_digits`'s. `wide`: the quotient is a comparison's operand, with
+    /// M = 63 (up to 62 decimal places).
     fn divide(&self, l: &Expr, r: &Expr, a: &Dec, b: &Dec, wide: bool) -> Result<Dec> {
         let (l1, d1) = self
             .num_precision(l)
@@ -1227,9 +1254,11 @@ impl<'a> Machine<'a> {
         let (l2, d2) = self
             .num_precision(r)
             .unwrap_or(((b.int_digits() + b.scale() as u32).max(1), b.scale() as u32));
-        let m: u32 = if wide || l1.max(l2) > 30 { 63 } else { 30 };
-        let cap = if wide { 62 } else { 37 };
-        let mut dr = m.saturating_sub(l1.saturating_sub(d1) + d2).min(cap);
+        let m = if wide { 63 } else { self.max_digits(l1, l2) };
+        let mut dr = m.saturating_sub(l1.saturating_sub(d1) + d2);
+        if wide {
+            dr = dr.min(62);
+        }
         loop {
             match a.div_scale(b, dr as u8) {
                 Ok(q) => return Ok(q),
@@ -1239,12 +1268,29 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// The most digits of an intermediate result of two operands of l1 and
+    /// l2 digits: 30 when neither they nor the EVAL's target have more, 31
+    /// when the longest has 31, 63 when it has more. The reference's table
+    /// says 63 (ILE RPG Reference, "Precision of Intermediate Results",
+    /// IBM i 7.5, https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/prectdf.htm);
+    /// IBM i 7.5 computes so: tools/golden/rpg-prec.txt (30), native230
+    /// n230_prc (a 31-digit operand: 31; 40 digits: 63) and native231
+    /// n231_prc (32 to 40 digits: 63; targets of 31, 32, 40, 62 and 63
+    /// digits), PUB400, 2026-11-27.
+    fn max_digits(&self, l1: u32, l2: u32) -> u32 {
+        match l1.max(l2).max(self.prec_target) {
+            0..=30 => 30,
+            31 => 31,
+            _ => 63,
+        }
+    }
+
     /// A sum, difference or product with the decimal places the precision
     /// rules give it (IBM i 7.5: %CHAR(p * p) of two 7,2 fields holding 10
     /// is 100.0000), when they are known; extra places cut off.
     fn to_rule_scale(&self, ex: &Expr, v: Dec) -> Dec {
         match self.num_precision(ex) {
-            Some((_, dr)) if dr <= 37 => v.rescale(dr as u8, false).unwrap_or(v),
+            Some((_, dr)) if dr <= 63 => v.rescale(dr as u8, false).unwrap_or(v),
             _ => v,
         }
     }
@@ -1252,7 +1298,7 @@ impl<'a> Machine<'a> {
     /// The digits and decimal places of a numeric expression under the ILE
     /// RPG precision rules, when they can be worked out: fields from their
     /// definitions, literals by their digits, +, -, * and / by the rules'
-    /// table with 30 digits at most (63 with a longer operand), %DEC(x: p:
+    /// table with `max_digits` at most, %DEC(x: p:
     /// s). Checked on IBM i 7.5 (tools/golden/rpg-prec.txt).
     fn num_precision(&self, ex: &Expr) -> Option<(u32, u32)> {
         match ex {
@@ -1269,7 +1315,7 @@ impl<'a> Machine<'a> {
             Expr::Bin(op, l, r) => {
                 let (l1, d1) = self.num_precision(l)?;
                 let (l2, d2) = self.num_precision(r)?;
-                let m: u32 = if l1.max(l2) > 30 { 63 } else { 30 };
+                let m = self.max_digits(l1, l2);
                 match op {
                     BinOp::Add | BinOp::Sub => {
                         let t = (l1.saturating_sub(d1).max(l2.saturating_sub(d2)) + 1).min(m);
@@ -3384,7 +3430,18 @@ impl<'a> Machine<'a> {
                 ext,
                 right,
             } => {
-                let mut v = self.eval(value)?;
+                // The target's digits count in the intermediate results'
+                // most digits (tools/golden/native231 n231_prc, PUB400,
+                // IBM i 7.5, 2026-11-27: 1 / 3 assigned to a 31,30 field
+                // has 30 decimals, to a 63,62 field 62; in %CHAR 29).
+                let digits = match self.type_of(target) {
+                    Some(t) if t.is_numeric() => t.precision().0,
+                    _ => 0,
+                };
+                let saved = std::mem::replace(&mut self.prec_target, digits);
+                let v = self.eval(value);
+                self.prec_target = saved;
+                let mut v = v?;
                 // A hexadecimal literal assigned to an integer or unsigned
                 // field: its bytes as an unsigned number (XMLSERVICE's
                 // convPad = x'40' on a 10I 0 field gives 64).
