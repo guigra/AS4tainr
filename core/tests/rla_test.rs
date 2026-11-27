@@ -20425,6 +20425,58 @@ dsply %char(c);
     assert_eq!(rows, ["first", "second"]);
 }
 
+/// EXECUTE ... USING of a statement that was never prepared, with a USING
+/// host variable that holds packed data that is not valid: the host
+/// variable is read first, so it is a decimal data error (status 00907)
+/// that MONITOR catches, not SQLCODE -518. A valid value still gives -518.
+/// Source: golden capture tools/golden/native97 n97_execute (PUB400, IBM i
+/// 7.5, 2026-11-19): `E 907`. The -518 with SQLSTATE 07003 for a statement
+/// not prepared is SQL0518's (IBM Docs, "SQL messages and codes", IBM i 7.5,
+/// https://www.ibm.com/docs/en/i/7.5.0?topic=codes-sql-messages; not in the
+/// capture).
+#[tokio::test]
+async fn execute_reads_its_using_values_before_the_statement() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-ds bad;
+  raw char(2) pos(1);
+  n packed(3:0) pos(1);
+end-ds;
+dcl-s line varchar(80);
+raw = x'FFFF';
+monitor;
+  exec sql execute s using :n;
+  line = 'C ' + %char(sqlcode) + ' ' + sqlstate;
+on-error;
+  line = 'E ' + %char(%status);
+endmon;
+dsply line;
+n = 5;
+exec sql execute s using :n;
+line = 'C ' + %char(sqlcode) + ' ' + sqlstate;
+dsply line;
+*inlr = *on;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "EXEUSE".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(r.messages, ["E 907", "C -518 07003"]);
+}
+
 /// CHGJOB and RTVJOBA (CL reference: SWS is eight characters 0, 1 or X,
 /// X leaving the switch as it is; DATFMT, DATSEP, INQMSGRPY and LOG
 /// level, severity and text; RTVJOBA returns them), %SWITCH (CL

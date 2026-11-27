@@ -1012,13 +1012,17 @@ impl Machine<'_> {
                 return self.sql_change(&text);
             }
             "EXECUTE" => {
+                // The USING host variables are read first: one that holds
+                // data that is not valid is a decimal data error (00907)
+                // even when the statement was never prepared (tools/golden/
+                // native97 n97_execute, PUB400, IBM i 7.5, 2026-11-19).
+                let values = self.using_values(sql)?;
                 let text = self
                     .sql
                     .prepared
                     .get(second)
                     .cloned()
                     .ok_or_else(|| anyhow!("SQL0518: Statement {second} was not prepared."))?;
-                let values = self.using_values(sql)?;
                 let text = fill_markers(&text, &values)?;
                 if let Some(o) = self.sql_ddl(&text)? {
                     return Ok(o);
