@@ -3,6 +3,31 @@ use as4tainr_core::{catalog, commands, dds, runtime, tn5250, users};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// A line to standard output for the commands that run once and end
+/// (`system`, `sql`, `attr`...). When the reader has gone, as with
+/// `as4tainr system ... | head`, the process ends with status 141, the
+/// status a shell gives a program that SIGPIPE ended (POSIX, "Shell Command
+/// Language", 2.8.2 Exit Status for Commands: 128 plus the signal number,
+/// SIGPIPE 13 on Linux), where `println!` would panic. The servers' log
+/// lines keep `println!`.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        stdout_line(format_args!($($arg)*))
+    };
+}
+
+fn stdout_line(args: std::fmt::Arguments) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.write_all(b"\n")) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        eprintln!("as4tainr: standard output: {e}");
+        std::process::exit(1);
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "as4tainr",
@@ -302,7 +327,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Cmd::Init => {
             let client = runtime::connect_db(&cli.database_url).await?;
             catalog::init(&client).await?;
-            println!("as4tainr catalog ready.");
+            outln!("as4tainr catalog ready.");
         }
         Cmd::Rstpwd { user } => {
             let client = runtime::connect_db(&cli.database_url).await?;
@@ -311,14 +336,14 @@ async fn run(cli: Cli) -> Result<u8> {
             if !users::reset_password(&client, &user).await? {
                 bail!("CPF2204: There is no user profile {user}.");
             }
-            println!(
+            outln!(
                 "Password of {user} reset to {user} (expired: it must be changed at the next sign-on)."
             );
         }
         Cmd::Crtlib { library, text } => {
             let client = runtime::connect_db(&cli.database_url).await?;
             catalog::create_library(&client, &library, &text).await?;
-            println!("Library {} was created.", library.to_ascii_uppercase());
+            outln!("Library {} was created.", library.to_ascii_uppercase());
         }
         Cmd::Crtbndcl { program, src, text } => {
             let (lib, name) = split_lib_file(&program)?;
@@ -329,7 +354,7 @@ async fn run(cli: Cli) -> Result<u8> {
             libl.extend(commands::USER_LIBRARY_LIST.iter().map(|l| l.to_string()));
             let pgm = as4tainr_core::clpgm::compile_in(&client, &libl, &name, &source).await?;
             catalog::create_cl_program(&mut client, &lib, &name, &text, &source, true).await?;
-            println!(
+            outln!(
                 "Program {} created in library {} ({} parameters, {} variables).",
                 pgm.name,
                 lib.to_ascii_uppercase(),
@@ -358,9 +383,9 @@ async fn run(cli: Cli) -> Result<u8> {
             .await?
             {
                 if json {
-                    println!("{}", serde_json::json!({ "message": msg }));
+                    outln!("{}", serde_json::json!({ "message": msg }));
                 } else {
-                    println!("{msg}");
+                    outln!("{msg}");
                 }
                 return Ok(0);
             }
@@ -376,7 +401,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                     as4tainr_core::sql::Outcome::Message(m) => serde_json::json!({ "message": m }),
                 };
-                println!("{v}");
+                outln!("{v}");
                 return Ok(0);
             }
             match out {
@@ -386,16 +411,16 @@ async fn run(cli: Cli) -> Result<u8> {
                     rows,
                 } => {
                     let (head, lines) = as4tainr_core::sql::format_rows(&columns, &numeric, &rows);
-                    println!("{head}");
+                    outln!("{head}");
                     for l in lines {
-                        println!("{l}");
+                        outln!("{l}");
                     }
-                    println!("{} rows selected.", rows.len());
+                    outln!("{} rows selected.", rows.len());
                 }
                 as4tainr_core::sql::Outcome::Count(kind, n) => {
-                    println!("{}", as4tainr_core::sql::count_message(kind, n))
+                    outln!("{}", as4tainr_core::sql::count_message(kind, n))
                 }
-                as4tainr_core::sql::Outcome::Message(m) => println!("{m}"),
+                as4tainr_core::sql::Outcome::Message(m) => outln!("{m}"),
             }
         }
         Cmd::Crtlf { file, src } => {
@@ -416,7 +441,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                 })
                 .collect();
-            println!(
+            outln!(
                 "Logical file {} created in library {} over {} (key: {}{}).",
                 lf.name,
                 lib.to_ascii_uppercase(),
@@ -440,7 +465,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let pf = dds::parse_pf(&name, &source)?;
             let mut client = runtime::connect_db(&cli.database_url).await?;
             catalog::create_physical_file(&mut client, &lib, &pf).await?;
-            println!(
+            outln!(
                 "File {} created in library {} ({} fields, key: {}).",
                 pf.name,
                 lib.to_ascii_uppercase(),
@@ -458,7 +483,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 .with_context(|| format!("reading {}", src.display()))?;
             let mut client = runtime::connect_db(&cli.database_url).await?;
             let f = catalog::create_display_file(&mut client, &lib, &name, &source).await?;
-            println!(
+            outln!(
                 "Display file {} created in library {} (record formats: {}).",
                 f.name,
                 lib.to_ascii_uppercase(),
@@ -476,7 +501,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 .with_context(|| format!("reading {}", csv.display()))?;
             let (lib, name) = (f.library.clone(), f.file.name.clone());
             let n = as4tainr_core::import::load_csv(&client, f, &text).await?;
-            println!("{n} records written to {lib}/{name}.");
+            outln!("{n} records written to {lib}/{name}.");
         }
         Cmd::Put { from, to, ccsid } => {
             let client = runtime::connect_db(&cli.database_url).await?;
@@ -508,14 +533,14 @@ async fn run(cli: Cli) -> Result<u8> {
                     n += 1;
                 }
             }
-            println!("{n} stream files copied to {to}.");
+            outln!("{n} stream files copied to {to}.");
         }
         Cmd::Get { from, to } => {
             let client = runtime::connect_db(&cli.database_url).await?;
             catalog::init(&client).await?;
             let (data, _) = as4tainr_core::ifs::read_file(&client, &from).await?;
             std::fs::write(&to, &data)?;
-            println!(
+            outln!(
                 "{} bytes copied from {from} to {}.",
                 data.len(),
                 to.display()
@@ -538,19 +563,19 @@ async fn run(cli: Cli) -> Result<u8> {
                 calls: Default::default(),
             };
             let report = as4tainr_core::import::import(&mut job, &dir, &lib).await?;
-            println!(
+            outln!(
                 "Import of {} into {}:",
                 dir.display(),
                 lib.to_ascii_uppercase()
             );
             for l in &report.lines {
-                println!("{l}");
+                outln!("{l}");
             }
             if report.failed > 0 {
-                println!("{} objects could not be created.", report.failed);
+                outln!("{} objects could not be created.", report.failed);
                 return Ok(1);
             }
-            println!("All objects created.");
+            outln!("All objects created.");
         }
         Cmd::System { args } => {
             let client = runtime::connect_db(&cli.database_url).await?;
@@ -588,7 +613,7 @@ async fn run(cli: Cli) -> Result<u8> {
             .await;
             as4tainr_core::spool::delete_temporary(&client).await;
             for l in &out.stdout {
-                println!("{l}");
+                outln!("{l}");
             }
             for l in &out.stderr {
                 eprintln!("{l}");
@@ -608,7 +633,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 as4tainr_core::pase_attr::setccsid(&client, &args).await
             };
             for l in &out.stdout {
-                println!("{l}");
+                outln!("{l}");
             }
             for l in &out.stderr {
                 eprintln!("{l}");
@@ -638,7 +663,7 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let out = as4tainr_core::qshdb2::run(&mut job, &args).await;
             for l in &out.stdout {
-                println!("{l}");
+                outln!("{l}");
             }
             for l in &out.stderr {
                 eprintln!("{l}");

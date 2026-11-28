@@ -627,3 +627,32 @@ error:
     assert!(text.contains("first line\nsecond 5"), "{text:?}");
     assert_eq!(system(&url, &[&format!("DLTLIB {lib}")]).rc, 0);
 }
+
+/// `as4tainr system ... | head`: a reader that goes away before the output
+/// is written. A C program such as PASE `system` is ended by SIGPIPE then,
+/// which a shell reports as status 128 + 13 = 141 (POSIX, "Shell Command
+/// Language", 2.8.2 Exit Status for Commands, read 2026-11-28; SIGPIPE is 13
+/// on Linux, signal(7)). as4tainr ends with that status, without a panic.
+#[test]
+fn system_output_to_a_closed_pipe() {
+    let Some(url) = db_url() else {
+        eprintln!("skipped: AS4TAINR_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_as4tainr"))
+        .arg("--database-url")
+        .arg(&url)
+        .arg("system")
+        .arg("DSPLIBL")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The read end closed at once: the command connects to the database
+    // first, so its first line meets a pipe with no reader.
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "panicked: {err}");
+    assert_eq!(out.status.code(), Some(141), "stderr: {err}");
+}
