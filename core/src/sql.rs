@@ -590,33 +590,25 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
         return Ok(sql.to_string());
     }
     // The files the statement names (by system or SQL name): only their
-    // columns count, when it names any.
+    // columns count, when it names any. They are found in the same query
+    // as the columns (`nf`), one round trip.
     let all_words: Vec<String> = words
         .iter()
         .map(|(a, b)| sql[*a..*b].to_ascii_uppercase())
         .collect();
-    let named_files: Vec<String> = client
-        .query_typed(
-            "SELECT DISTINCT name FROM as4tainr.files
-              WHERE library = ANY($1) AND (name = ANY($2) OR upper(sql_name) = ANY($2))",
-            &[(&libl, Type::TEXT_ARRAY), (&all_words, Type::TEXT_ARRAY)],
-        )
-        .await?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect();
-    let scope = !named_files.is_empty();
+    let params: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 3] = [
+        (&libl, Type::TEXT_ARRAY),
+        (&names, Type::TEXT_ARRAY),
+        (&all_words, Type::TEXT_ARRAY),
+    ];
     let rows = client
         .query_typed(
-            "SELECT DISTINCT name, alias FROM as4tainr.file_fields
+            "WITH nf AS (SELECT name FROM as4tainr.files
+                          WHERE library = ANY($1) AND (name = ANY($3) OR upper(sql_name) = ANY($3)))
+             SELECT DISTINCT name, alias FROM as4tainr.file_fields
               WHERE library = ANY($1) AND alias IS NOT NULL AND alias <> name AND name = ANY($2)
-                AND (NOT $4 OR file = ANY($3))",
-            &[
-                (&libl, Type::TEXT_ARRAY),
-                (&names, Type::TEXT_ARRAY),
-                (&named_files, Type::TEXT_ARRAY),
-                (&scope, Type::BOOL),
-            ],
+                AND (NOT EXISTS (SELECT 1 FROM nf) OR file IN (SELECT name FROM nf))",
+            &params,
         )
         .await?;
     if rows.is_empty() {
@@ -635,11 +627,13 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
     }
     // A name that is some file's own column (SQL name) stays as it is.
     let real: Vec<String> = client
-        .query(
-            "SELECT DISTINCT coalesce(alias, name) FROM as4tainr.file_fields
+        .query_typed(
+            "WITH nf AS (SELECT name FROM as4tainr.files
+                          WHERE library = ANY($1) AND (name = ANY($3) OR upper(sql_name) = ANY($3)))
+             SELECT DISTINCT coalesce(alias, name) FROM as4tainr.file_fields
               WHERE library = ANY($1) AND coalesce(alias, name) = ANY($2)
-                AND (NOT $4 OR file = ANY($3))",
-            &[&libl, &names, &named_files, &scope],
+                AND (NOT EXISTS (SELECT 1 FROM nf) OR file IN (SELECT name FROM nf))",
+            &params,
         )
         .await?
         .into_iter()
@@ -647,10 +641,10 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
         .collect();
     // Nor do names of files and libraries.
     let objects: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT name FROM as4tainr.objects
               WHERE (library = ANY($1) AND objtype = '*FILE' OR objtype = '*LIB') AND name = ANY($2)",
-            &[&libl, &names],
+            &[(&libl, Type::TEXT_ARRAY), (&names, Type::TEXT_ARRAY)],
         )
         .await?
         .into_iter()
@@ -4593,10 +4587,17 @@ impl Session {
             }
             // A change: committed when its trigger programs (if any) end
             // normally.
-            self.client.batch_execute("BEGIN").await?;
+            // BEGIN and the trigger program check go out together, in that
+            // order, on the same connection (one round trip's wait).
+            let (begin, any) = futures_util::future::join(
+                self.client.batch_execute("BEGIN"),
+                crate::pftrg::any(&self.client),
+            )
+            .await;
+            begin?;
             let data = crate::runtime::DataSession::Sql(self.client.clone());
             let (r, keep) = self
-                .exec_change(data, catalog_client, &t, &text, false)
+                .exec_change(data, catalog_client, &t, &text, false, Some(any))
                 .await;
             if r.is_ok() || keep {
                 self.client.batch_execute("COMMIT").await?
@@ -4630,7 +4631,7 @@ impl Session {
             self.exec_on(&d.client, &t, text).await
         } else {
             let data = crate::runtime::DataSession::Cmt(d.clone());
-            self.exec_change(data, catalog_client, &t, &text, true)
+            self.exec_change(data, catalog_client, &t, &text, true, None)
                 .await
                 .0
         };
@@ -4735,8 +4736,14 @@ impl Session {
         t: &Translated,
         text: &str,
         cmt: bool,
+        any: Option<bool>,
     ) -> (Result<Exec>, bool) {
-        if !crate::pftrg::any(data.client()).await {
+        // Has any file trigger programs? (`any`: asked already, with BEGIN.)
+        let any = match any {
+            Some(a) => a,
+            None => crate::pftrg::any(data.client()).await,
+        };
+        if !any {
             return (
                 self.exec_on(data.client(), t, text.to_string()).await,
                 false,
@@ -4855,8 +4862,10 @@ impl Session {
                 types,
             })
         } else {
+            // One round trip: an unnamed statement with no parameters,
+            // as execute would prepare and then run.
             let n = client
-                .execute(&text, &[])
+                .execute_typed(&text, &[])
                 .await
                 .map_err(|e| map_error(&e, &text))?;
             if n > 0 {
