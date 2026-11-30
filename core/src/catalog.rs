@@ -817,9 +817,13 @@ pub async fn object_exists(
         )
     };
     Ok(client
-        .query_opt(
+        .query_typed_opt(
             "SELECT 1 FROM as4tainr.objects WHERE library = ANY($1) AND name=$2 AND objtype=$3",
-            &[&libs, &name, &objtype],
+            &[
+                (&libs, tokio_postgres::types::Type::TEXT_ARRAY),
+                (&name, tokio_postgres::types::Type::TEXT),
+                (&objtype, tokio_postgres::types::Type::TEXT),
+            ],
         )
         .await?
         .is_some())

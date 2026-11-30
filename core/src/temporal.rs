@@ -522,11 +522,11 @@ async fn long_timestamp_chars(client: &Client, libl: &[String], sql: &str) -> Re
     }
     use crate::sql::Tok;
     let rows = client
-        .query(
+        .query_typed(
             "SELECT upper(coalesce(alias, name)), min(length), max(length) FROM as4tainr.file_fields
               WHERE library = ANY($1) AND data_type = 'Z' AND length > 26
               GROUP BY 1",
-            &[&libl],
+            &[(&libl, tokio_postgres::types::Type::TEXT_ARRAY)],
         )
         .await?;
     if rows.is_empty() {

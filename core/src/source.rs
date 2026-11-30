@@ -16,6 +16,7 @@
 //! lines again ([`open_member`], [`close_member`]).
 
 use anyhow::{anyhow, bail, Result};
+use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
 use crate::catalog::validate_name;
@@ -759,10 +760,10 @@ pub async fn sql_sources(client: &Client, libl: &[String], sql: &str) -> Result<
     let mut libs_all: Vec<String> = libl.to_vec();
     libs_all.extend(cands.iter().filter_map(|c| c.1.clone()));
     let files: Vec<(String, String, String)> = client
-        .query(
+        .query_typed(
             "SELECT library, name, attribute FROM as4tainr.objects
               WHERE objtype = '*FILE' AND name = ANY($1) AND library = ANY($2)",
-            &[&names, &libs_all],
+            &[(&names, Type::TEXT_ARRAY), (&libs_all, Type::TEXT_ARRAY)],
         )
         .await?
         .iter()

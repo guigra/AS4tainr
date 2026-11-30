@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::{bail, Result};
+use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
 /// (job, library, variable) → the value set (None: NULL).
@@ -118,9 +119,9 @@ pub async fn substitute(client: &Client, libl: &[String], sql: &str) -> Result<S
         return Ok(sql.to_string());
     }
     let rows = client
-        .query(
+        .query_typed(
             "SELECT library, name, data_type, dft FROM as4tainr.sql_variables WHERE name = ANY($1)",
-            &[&names],
+            &[(&names, Type::TEXT_ARRAY)],
         )
         .await?;
     if rows.is_empty() {
@@ -132,7 +133,7 @@ pub async fn substitute(client: &Client, libl: &[String], sql: &str) -> Result<S
         .collect();
     // Columns of the files the statement names win over variables.
     let columns: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT upper(coalesce(ff.alias, ff.name)) FROM as4tainr.file_fields ff
               WHERE ff.library = ANY($1) AND ff.file IN (
                     SELECT f.name FROM as4tainr.files f
@@ -141,7 +142,7 @@ pub async fn substitute(client: &Client, libl: &[String], sql: &str) -> Result<S
               WHERE ff.library = ANY($1) AND ff.file IN (
                     SELECT f.name FROM as4tainr.files f
                      WHERE f.library = ANY($1) AND (f.name = ANY($2) OR upper(f.sql_name) = ANY($2)))",
-            &[&libl, &names],
+            &[(&libl, Type::TEXT_ARRAY), (&names, Type::TEXT_ARRAY)],
         )
         .await?
         .into_iter()

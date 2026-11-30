@@ -671,7 +671,7 @@ pub async fn sql_tables_free(
     }
     // Most of the time no job holds any object lock: one query then.
     let any: bool = client
-        .query_one("SELECT EXISTS (SELECT 1 FROM as4tainr.object_locks)", &[])
+        .query_typed_one("SELECT EXISTS (SELECT 1 FROM as4tainr.object_locks)", &[])
         .await?
         .get(0);
     if !any {
