@@ -25,6 +25,7 @@
 //! See docs/sql.md for what is not supported yet.
 
 use anyhow::{anyhow, bail, Result};
+use tokio_postgres::types::Type;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::catalog::{self, ident};
@@ -595,10 +596,10 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
         .map(|(a, b)| sql[*a..*b].to_ascii_uppercase())
         .collect();
     let named_files: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT name FROM as4tainr.files
               WHERE library = ANY($1) AND (name = ANY($2) OR upper(sql_name) = ANY($2))",
-            &[&libl, &all_words],
+            &[(&libl, Type::TEXT_ARRAY), (&all_words, Type::TEXT_ARRAY)],
         )
         .await?
         .into_iter()
@@ -606,11 +607,16 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
         .collect();
     let scope = !named_files.is_empty();
     let rows = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT name, alias FROM as4tainr.file_fields
               WHERE library = ANY($1) AND alias IS NOT NULL AND alias <> name AND name = ANY($2)
                 AND (NOT $4 OR file = ANY($3))",
-            &[&libl, &names, &named_files, &scope],
+            &[
+                (&libl, Type::TEXT_ARRAY),
+                (&names, Type::TEXT_ARRAY),
+                (&named_files, Type::TEXT_ARRAY),
+                (&scope, Type::BOOL),
+            ],
         )
         .await?;
     if rows.is_empty() {
