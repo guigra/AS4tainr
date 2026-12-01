@@ -4396,6 +4396,17 @@ mod tests {
 
 // ------------------------------------------------------------ programs
 
+/// The tables a statement waits for when other jobs lock them
+/// (`Session::exec_locked`): the statement as written, the library list
+/// its unqualified names are looked for in, the job that runs it and how
+/// long it waits.
+pub struct LockWait<'a> {
+    pub stmt: &'a str,
+    pub libl: &'a [String],
+    pub owner: &'a str,
+    pub wait: std::time::Duration,
+}
+
 /// What an embedded statement returned: rows (each value as text, NULL as
 /// None) or a count of rows changed.
 #[derive(Debug, Clone, PartialEq)]
@@ -4546,16 +4557,47 @@ impl Session {
     /// Run one statement (host variables already in it as literals).
     /// `catalog_client` reads file descriptions (INSERT without columns).
     pub async fn exec(&self, catalog_client: &Client, sql: &str) -> Result<Exec> {
+        self.exec_locked(catalog_client, sql, None).await
+    }
+
+    /// [`Session::exec`], after waiting for other jobs' locks on the
+    /// tables `lock` names (objlock.rs `sql_tables_free`). Whether any
+    /// job holds an object lock is asked with the first catalog queries
+    /// (one round trip's wait); when one does, the statement waits for the
+    /// tables to be free and its catalog queries are asked again after,
+    /// as when the wait came first.
+    pub async fn exec_locked(
+        &self,
+        catalog_client: &Client,
+        sql: &str,
+        lock: Option<LockWait<'_>>,
+    ) -> Result<Exec> {
         // The global variables and the rewrite of the statement as it is
         // are asked together (one round trip's wait); the rewrite counts
         // when no variable changed the statement, else it is done again
         // on the new text, as one after the other would.
-        let (substituted, early) = futures_util::future::join(
+        let (substituted, early, locked) = futures_util::future::join3(
             crate::sqlvar::substitute(catalog_client, &self.libl, sql),
             crate::temporal::rewrite(catalog_client, &self.libl, sql),
+            async {
+                match &lock {
+                    Some(l) => crate::objlock::sql_lock_probe(catalog_client, l.stmt).await,
+                    None => Ok(false),
+                }
+            },
         )
         .await;
-        let substituted = substituted?;
+        let (substituted, early) = match (locked?, &lock) {
+            (true, Some(l)) => {
+                crate::objlock::sql_tables_wait(catalog_client, l.stmt, l.libl, l.owner, l.wait)
+                    .await?;
+                let substituted =
+                    crate::sqlvar::substitute(catalog_client, &self.libl, sql).await?;
+                let early = crate::temporal::rewrite(catalog_client, &self.libl, sql).await;
+                (substituted, early)
+            }
+            _ => (substituted?, early),
+        };
         let sql = &if substituted == sql {
             early?
         } else {

@@ -665,19 +665,36 @@ pub async fn sql_tables_free(
     owner: &str,
     wait: Duration,
 ) -> Result<()> {
-    let tables = sql_tables(stmt);
-    if tables.is_empty() {
+    if !sql_lock_probe(client, stmt).await? {
         return Ok(());
     }
-    // Most of the time no job holds any object lock: one query then.
-    let any: bool = client
+    sql_tables_wait(client, stmt, libl, owner, wait).await
+}
+
+/// May another job's lock hold up the statement? False when it names no
+/// table or, as most of the time, no job holds any object lock: one query
+/// (none for no table), which the caller may send along with others
+/// (sql.rs `Session::exec_locked`).
+pub async fn sql_lock_probe(client: &Client, stmt: &str) -> Result<bool> {
+    if sql_tables(stmt).is_empty() {
+        return Ok(false);
+    }
+    Ok(client
         .query_typed_one("SELECT EXISTS (SELECT 1 FROM as4tainr.object_locks)", &[])
         .await?
-        .get(0);
-    if !any {
-        return Ok(());
-    }
-    for (lib, name, write) in tables {
+        .get(0))
+}
+
+/// The wait of [`sql_tables_free`] once some job holds an object lock:
+/// each table the statement names, until no other job's lock conflicts.
+pub async fn sql_tables_wait(
+    client: &Client,
+    stmt: &str,
+    libl: &[String],
+    owner: &str,
+    wait: Duration,
+) -> Result<()> {
+    for (lib, name, write) in sql_tables(stmt) {
         let libs = match &lib {
             Some(l) => vec![crate::qtemp::real(l)],
             None => libl.to_vec(),

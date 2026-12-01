@@ -27,6 +27,10 @@ pub(super) struct SqlState {
     /// File names an override gives another file for SQL: name → what
     /// its temporary view shows.
     ovr_views: HashMap<String, String>,
+    /// The statement whose tables the next run_sql waits for when other
+    /// jobs lock them, the lock check sent with the catalog queries
+    /// (sql_statement, `Session::exec_locked`).
+    pending_lock: Option<String>,
 }
 
 /// The cursors and prepared statements of a module that stays active (a
@@ -542,8 +546,18 @@ impl Machine<'_> {
         self.sql_overrides(sql)?;
         let client = self.io.client;
         let rt = self.io.rt.clone();
+        let pending = self.sql.pending_lock.take();
+        let libl = self.io.libl.clone();
+        let owner = self.io.job_key.clone();
         let s = self.session()?;
-        rt.block_on(s.exec(client, sql))
+        let lock = pending.as_deref().map(|stmt| crate::sql::LockWait {
+            stmt,
+            libl: &libl,
+            owner: &owner,
+            // The record wait, as sql_statement's (verify57, verify60).
+            wait: crate::runtime::default_record_wait(),
+        });
+        rt.block_on(s.exec_locked(client, sql, lock))
     }
 
     /// Database file overrides in effect for the names the statement uses
@@ -908,7 +922,13 @@ impl Machine<'_> {
         // tools/golden/verify57.txt z57_sql: a DELETE waited until the
         // other job's 40-second hold ended, 30-39 seconds, and then
         // deleted).
-        {
+        // A statement that goes on to run_sql (an INSERT, UPDATE or
+        // DELETE, a SELECT INTO) has the check made there, sent with the
+        // statement's first catalog queries.
+        self.sql.pending_lock = None;
+        if lock_checked_in_run(sql) {
+            self.sql.pending_lock = Some(sql.to_string());
+        } else {
             let libl = self.io.libl.clone();
             // The record wait (60 seconds, WAITRCD's default): a DELETE
             // outwaited another job's 40-second hold (verify57 z57_sql) and
@@ -1706,4 +1726,47 @@ fn db2_timestamp(t: &str) -> String {
     let mut f = frac.to_string();
     f.truncate(6);
     format!("{date}-{}.{f:0<6}", hms.replace(':', "."))
+}
+
+/// Does sql_statement send this statement on to run_sql with no other
+/// use of its tables before (the end of its dispatch: an INSERT, UPDATE or
+/// DELETE that is not positioned and not a blocked INSERT, a SELECT,
+/// VALUES or WITH with INTO)? Then run_sql makes its lock check.
+fn lock_checked_in_run(sql: &str) -> bool {
+    let w = words(sql);
+    let first = w.first().map(String::as_str).unwrap_or("");
+    let positioned = w.windows(2).any(|p| p[0] == "CURRENT" && p[1] == "OF");
+    match first {
+        "INSERT" => !positioned && !w.iter().any(|x| x == "ROWS"),
+        "UPDATE" | "DELETE" => !positioned,
+        "SELECT" | "VALUES" | "WITH" => find_word(sql, "INTO").is_some(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_checked_in_run;
+
+    #[test]
+    fn statements_whose_lock_check_goes_with_their_catalog_queries() {
+        // The statements sql_statement sends on to run_sql: their tables'
+        // lock check is made there (no behavior change: the same wait and
+        // SQL0913, verify57 z57_sql, verify60 c60_sql).
+        assert!(lock_checked_in_run("DELETE FROM T WHERE K = :k"));
+        assert!(lock_checked_in_run("UPDATE T SET A = 1"));
+        assert!(lock_checked_in_run("INSERT INTO T VALUES (:a)"));
+        assert!(lock_checked_in_run("SELECT A INTO :a FROM T"));
+        // The others keep it before their dispatch.
+        assert!(!lock_checked_in_run(
+            "DECLARE C1 CURSOR FOR SELECT A FROM T"
+        ));
+        assert!(!lock_checked_in_run(
+            "UPDATE T SET A = 1 WHERE CURRENT OF C1"
+        ));
+        assert!(!lock_checked_in_run("INSERT INTO T 10 ROWS VALUES (:ds)"));
+        assert!(!lock_checked_in_run("SELECT A FROM T"));
+        assert!(!lock_checked_in_run("CALL P(:a)"));
+        assert!(!lock_checked_in_run("DROP TABLE T"));
+    }
 }
