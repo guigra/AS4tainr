@@ -1760,6 +1760,73 @@ exec sql insert into custmast (cusno, cusnam, cuscty, cusbal) values (23, 'Never
         .unwrap();
 }
 
+/// A statement that fails under commitment control changes nothing, and
+/// the changes made before it in the unit of work stay until COMMIT
+/// makes them permanent. Source: IBM Docs, "Database SQL programming",
+/// IBM i 7.1, https://www.ibm.com/docs/en/ssw_ibm_i_71/sqlp/rbafy.pdf
+/// (UPDATE errors: under COMMIT(*CHG), (*CS), (*ALL) or (*RR) the rows a
+/// failing statement already changed get their earlier values back) and
+/// IBM Docs, "Db2 for i SQL Reference", IBM i 7.5,
+/// https://www.ibm.com/docs/en/ssw_ibm_i_75/pdf/rbafzpdf.pdf (a commit
+/// ends the unit of work with the changes made in it), read 2026-12-01.
+/// Here a two-row INSERT whose second row duplicates a key (SQL0803,
+/// SQLCODE -803) leaves out its first row too; the row inserted before
+/// it and the one inserted after are committed.
+#[tokio::test]
+async fn sql_failing_statement_under_commitment_control() {
+    use as4tainr_core::commands::{Environment, Job, Outcome};
+    use as4tainr_core::jobs;
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let mut c = runtime::connect_db(&url).await.unwrap();
+    let src = "**FREE
+exec sql set option commit = *chg;
+exec sql insert into custmast (cusno, cusnam, cuscty, cusbal) values (40, 'Before', 'Y', 0);
+dsply %char(sqlcode);
+exec sql insert into custmast (cusno, cusnam, cuscty, cusbal)
+  values (41, 'Undone', 'Y', 0), (40, 'Duplicate', 'Y', 0);
+dsply %char(sqlcode);
+exec sql insert into custmast (cusno, cusnam, cuscty, cusbal) values (42, 'After', 'Y', 0);
+dsply %char(sqlcode);
+exec sql commit;
+*inlr = *on;
+";
+    catalog::create_program(&mut c, &lib, "CMTFAIL", "SQLRPGLE", "", src, true)
+        .await
+        .unwrap();
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    // A job of its own: the commitment definition SQL starts is the
+    // job's, not one another test left for this process.
+    let id = jobs::start_interactive(
+        &client,
+        &format!("F{}", &lib[1..]),
+        "QSECOFR",
+        None,
+        std::slice::from_ref(&lib),
+    )
+    .await
+    .unwrap();
+    let mut job = Job {
+        client: &client,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: None,
+        libl: vec![lib.clone()],
+        display: None,
+        id: Some(id.clone()),
+        calls: Default::default(),
+    };
+    let m = match job.run("CALL CMTFAIL").await.unwrap() {
+        Outcome::Messages(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(m, ["DSPLY  0", "DSPLY  -803", "DSPLY  0"]);
+    assert_eq!(cusnos_above_6(&client, &lib).await, ["40", "42"]);
+    jobs::end(&client, &id, true).await.unwrap();
+}
+
 /// SQL procedures and functions (Db2 for i SQL Reference: CREATE
 /// PROCEDURE (SQL), CREATE FUNCTION (SQL scalar), CALL, compound
 /// statements, DECLARE HANDLER, SIGNAL, GET DIAGNOSTICS, FOR, LOOP,

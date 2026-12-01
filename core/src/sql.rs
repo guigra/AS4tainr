@@ -4676,36 +4676,66 @@ impl Session {
             }
             return r;
         };
+        // The savepoint, the library list, the job and the program are set
+        // in one batch and, for a change, whether any file has trigger
+        // programs is asked with it (one round trip's wait).
         let path: Vec<String> = self.libl.iter().map(|l| ident(l)).collect();
-        d.client
-            .batch_execute(&format!(
-                "SAVEPOINT as4tainr_stmt; SET LOCAL search_path TO {}{}",
-                joined_path(&path),
-                qtemp_setting(true)
-            ))
-            .await?;
+        let mut set_up = format!(
+            "SAVEPOINT as4tainr_stmt; SET LOCAL search_path TO {}{}",
+            joined_path(&path),
+            qtemp_setting(true)
+        );
         if let Some((u, c, j)) = &self.context {
-            d.client
-                .batch_execute(&context_sql_in(u, c.as_deref(), j.as_deref(), true))
-                .await?;
+            set_up.push_str("; ");
+            set_up.push_str(&context_sql_in(u, c.as_deref(), j.as_deref(), true));
         }
         if let Some((n, l)) = &self.program {
-            d.client
-                .execute(
-                    "SELECT set_config('as4tainr.program', $1, true), set_config('as4tainr.program_lib', $2, true)",
-                    &[n, l],
-                )
-                .await?;
+            let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            set_up.push_str(&format!(
+                "; SELECT set_config('as4tainr.program', {}, true), set_config('as4tainr.program_lib', {}, true)",
+                q(n),
+                q(l)
+            ));
         }
-        let r = if t.kind == Kind::Query {
-            self.exec_on(&d.client, &t, text).await
+        let change = t.kind != Kind::Query;
+        let (set, any) = futures_util::future::join(d.client.batch_execute(&set_up), async {
+            change && crate::pftrg::any(&d.client).await
+        })
+        .await;
+        set?;
+        let (r, released) = if !change {
+            (self.exec_on(&d.client, &t, text).await, false)
+        } else if !any {
+            // No trigger programs: the savepoint is released with the
+            // statement (one round trip's wait). When the statement fails
+            // the release fails too, the transaction being aborted, and
+            // the savepoint is still there to roll back to.
+            let text = db2_datetime_literals(&d.client, text, true).await;
+            let (n, rel) = futures_util::future::join(
+                d.client.execute_typed(&text, &[]),
+                d.client.batch_execute("RELEASE SAVEPOINT as4tainr_stmt"),
+            )
+            .await;
+            match n {
+                Ok(n) => {
+                    rel?;
+                    if n > 0 {
+                        d.changed();
+                    }
+                    (Ok(Exec::Count(t.kind, n)), true)
+                }
+                Err(e) => (Err(map_error(&e, &text)), false),
+            }
         } else {
             let data = crate::runtime::DataSession::Cmt(d.clone());
-            self.exec_change(data, catalog_client, &t, &text, true, None)
+            let r = self
+                .exec_change(data, catalog_client, &t, &text, true, Some(true))
                 .await
-                .0
+                .0;
+            (r, false)
         };
         match &r {
+            Ok(_) if released => {}
             Ok(_) => {
                 d.client
                     .batch_execute("RELEASE SAVEPOINT as4tainr_stmt")
