@@ -33645,6 +33645,120 @@ async fn sql_waits_for_another_jobs_object_lock() {
     .unwrap();
 }
 
+// Embedded SQL's INSERT, UPDATE and SELECT INTO on a table another job
+// holds *EXCL each wait, then SQLCODE -913, SQLSTATE 57033, with the table
+// unchanged; once the lock is gone they run. RUNSQL's INSERT and UPDATE
+// waited and gave SQL0913 on PUB400 (2026-11-06, tools/golden/verify56.txt
+// y56_ins, y56_upd), as its CREATE TABLE AS SELECT, which reads the
+// table, did (y56_cta); an embedded statement gave -913 and 57033
+// (verify60 c60_sql). The record wait is 500 milliseconds here.
+#[tokio::test]
+async fn embedded_sql_statements_wait_for_another_jobs_object_lock() {
+    use as4tainr_core::commands::{Environment, Job};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let other = runtime::connect_db(&url).await.unwrap();
+    runtime::job_session(
+        &other,
+        Some(&format!("000085/QSECOFR/E{}", &lib[1..])),
+        std::time::Duration::from_millis(500),
+    )
+    .await
+    .unwrap();
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let mk = |c| Job {
+        client: c,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: vec![lib.clone(), "QGPL".into()],
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    let mut a = mk(&client);
+    a.id = Some(
+        as4tainr_core::jobs::start_interactive(
+            &client,
+            &format!("A{}", &lib[1..]),
+            "QSECOFR",
+            None,
+            std::slice::from_ref(&lib),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut b = mk(&other);
+    for q in [
+        format!("CREATE TABLE {lib}/SQLF (K INTEGER NOT NULL)"),
+        format!("INSERT INTO {lib}/SQLF VALUES(1), (2)"),
+        format!("CREATE TABLE {lib}/SQLO (N INTEGER NOT NULL, RES CHAR(40) NOT NULL)"),
+    ] {
+        a.run(&format!("RUNSQL SQL('{q}') COMMIT(*NONE)"))
+            .await
+            .unwrap();
+    }
+    let low = lib.to_ascii_lowercase();
+    let src = format!(
+        "**FREE\nctl-opt dftactgrp(*no);\ndcl-f SQLO usage(*output) rename(SQLO:SQLR);\ndcl-s k int(10);\nexec sql set option commit = *none;\nexec sql insert into {lib}/SQLF values(3);\nn = 1;\nres = 'INS ' + %char(sqlcode) + ' ' + sqlstate;\nwrite SQLR;\nexec sql update {lib}/SQLF set K = 4 where K = 1;\nn = 2;\nres = 'UPD ' + %char(sqlcode) + ' ' + sqlstate;\nwrite SQLR;\nexec sql select K into :k from {lib}/SQLF where K = 2;\nn = 3;\nres = 'SEL ' + %char(sqlcode) + ' ' + sqlstate + ' ' + %char(k);\nwrite SQLR;\n*inlr = *on;\n"
+    );
+    as4tainr_core::ifs::write_file(
+        &client,
+        &format!("/tmp/{low}e.sqlrpgle"),
+        src.as_bytes(),
+        819,
+        0o644,
+        "QSECOFR",
+    )
+    .await
+    .unwrap();
+    b.run(&format!(
+        "CRTSQLRPGI OBJ({lib}/SQLE) SRCSTMF('/tmp/{low}e.sqlrpgle') COMMIT(*NONE)"
+    ))
+    .await
+    .unwrap();
+    async fn results(c: &Client, low: &str) -> Vec<String> {
+        c.query(&format!("SELECT res FROM {low}.sqlo ORDER BY n"), &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<_, String>(0).trim().to_string())
+            .collect()
+    }
+    async fn keys(c: &Client, low: &str) -> Vec<i32> {
+        c.query(&format!("SELECT k FROM {low}.sqlf ORDER BY k"), &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<_, i32>(0))
+            .collect()
+    }
+    a.run(&format!("ALCOBJ OBJ(({lib}/SQLF *FILE *EXCL)) WAIT(0)"))
+        .await
+        .unwrap();
+    b.run(&format!("CALL PGM({lib}/SQLE)")).await.unwrap();
+    assert_eq!(
+        results(&client, &low).await,
+        ["INS -913 57033", "UPD -913 57033", "SEL -913 57033 0"]
+    );
+    assert_eq!(keys(&client, &low).await, [1, 2]);
+    a.run(&format!("DLCOBJ OBJ(({lib}/SQLF *FILE *EXCL))"))
+        .await
+        .unwrap();
+    client
+        .execute(&format!("DELETE FROM {low}.sqlo"), &[])
+        .await
+        .unwrap();
+    b.run(&format!("CALL PGM({lib}/SQLE)")).await.unwrap();
+    assert_eq!(
+        results(&client, &low).await,
+        ["INS 0 00000", "UPD 0 00000", "SEL 0 00000 2"]
+    );
+    assert_eq!(keys(&client, &low).await, [2, 3, 4]);
+}
+
 // RPG IN *LOCK holds *EXCLRD on the data area (WRKOBJLCK shows it);
 // another job's CHGDTAARA waits the job's default wait time (1 second
 // here), then CPF1063, and its IN *LOCK waits, then status 00431 with
