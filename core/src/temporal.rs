@@ -521,14 +521,14 @@ async fn long_timestamp_chars(client: &Client, libl: &[String], sql: &str) -> Re
         return Ok(sql.to_string());
     }
     use crate::sql::Tok;
-    let rows = client
-        .query_typed(
-            "SELECT upper(coalesce(alias, name)), min(length), max(length) FROM as4tainr.file_fields
+    let rows = crate::catcache::query_typed(
+        client,
+        "SELECT upper(coalesce(alias, name)), min(length), max(length) FROM as4tainr.file_fields
               WHERE library = ANY($1) AND data_type = 'Z' AND length > 26
               GROUP BY 1",
-            &[(&libl, tokio_postgres::types::Type::TEXT_ARRAY)],
-        )
-        .await?;
+        &[(&libl, tokio_postgres::types::Type::TEXT_ARRAY)],
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(sql.to_string());
     }
@@ -583,15 +583,15 @@ async fn long_timestamp_chars(client: &Client, libl: &[String], sql: &str) -> Re
 /// Names (system and SQL) of the files that have IMPLICITLY HIDDEN
 /// columns.
 async fn hidden_names(client: &Client) -> Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT DISTINCT f.name, COALESCE(f.sql_name, '')
+    let rows = crate::catcache::query(
+        client,
+        "SELECT DISTINCT f.name, COALESCE(f.sql_name, '')
                FROM as4tainr.file_fields ff
                JOIN as4tainr.files f ON f.library = ff.library AND f.name = ff.file
               WHERE ff.hidden",
-            &[],
-        )
-        .await?;
+        &[],
+    )
+    .await?;
     let mut out = Vec::new();
     for r in rows {
         let a: String = r.get(0);

@@ -118,12 +118,12 @@ pub async fn substitute(client: &Client, libl: &[String], sql: &str) -> Result<S
     if names.is_empty() {
         return Ok(sql.to_string());
     }
-    let rows = client
-        .query_typed(
-            "SELECT library, name, data_type, dft FROM as4tainr.sql_variables WHERE name = ANY($1)",
-            &[(&names, Type::TEXT_ARRAY)],
-        )
-        .await?;
+    let rows = crate::catcache::query_typed(
+        client,
+        "SELECT library, name, data_type, dft FROM as4tainr.sql_variables WHERE name = ANY($1)",
+        &[(&names, Type::TEXT_ARRAY)],
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(sql.to_string());
     }
@@ -132,8 +132,8 @@ pub async fn substitute(client: &Client, libl: &[String], sql: &str) -> Result<S
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect();
     // Columns of the files the statement names win over variables.
-    let columns: Vec<String> = client
-        .query_typed(
+    let columns: Vec<String> = crate::catcache::query_typed(
+            client,
             "SELECT DISTINCT upper(coalesce(ff.alias, ff.name)) FROM as4tainr.file_fields ff
               WHERE ff.library = ANY($1) AND ff.file IN (
                     SELECT f.name FROM as4tainr.files f

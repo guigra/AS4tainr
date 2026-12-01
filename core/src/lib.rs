@@ -19,6 +19,7 @@
 pub mod authority;
 pub mod autl;
 pub mod catalog;
+pub mod catcache;
 pub mod cl;
 pub mod cllist;
 pub mod clpgm;

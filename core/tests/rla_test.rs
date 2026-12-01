@@ -4121,6 +4121,154 @@ CREATE TABLE {lib}.OBJS AS (SELECT OBJNAME, OBJTYPE, CURRENT TIMESTAMP AS TS FRO
     );
 }
 
+/// A statement that failed because a name was not in the catalog runs once
+/// another job has added it: what a session finds in the catalog is never
+/// older than the catalog (the session keeps its catalog queries while the
+/// catalog does not change). Expected values: a name that is neither a
+/// column nor a global variable is SQL0206 (IBM Docs, "SQL messages and
+/// codes", IBM i 7.5: SQLCODE -206, SQLSTATE 42703, "column or global
+/// variable not found"); a global variable not SET in a job has its
+/// DEFAULT there (PUB400, IBM i 7.5, verify30 w30_dft).
+#[tokio::test]
+async fn sql_catalog_queries_kept_until_the_catalog_changes() {
+    use as4tainr_core::commands::{Environment, Job};
+    use as4tainr_core::sql::{self, Exec};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let libl = vec![lib.clone()];
+    let session = sql::Session::open(&client, &url, &libl).await.unwrap();
+    let value = |r: Exec| match r {
+        Exec::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    // The same statement twice gives the same rows.
+    let plain = "SELECT CUSNO FROM CUSTMAST ORDER BY CUSNO FETCH FIRST 1 ROW ONLY";
+    let first = value(session.exec(&client, plain).await.unwrap());
+    assert_eq!(value(session.exec(&client, plain).await.unwrap()), first);
+    // A name not in the catalog, twice; then another job creates it.
+    let stmt = "SELECT GVX FROM CUSTMAST ORDER BY CUSNO FETCH FIRST 1 ROW ONLY";
+    for _ in 0..2 {
+        let e = session.exec(&client, stmt).await.unwrap_err().to_string();
+        assert!(e.contains("SQL0206"), "{e}");
+    }
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let other = runtime::connect_db(&url).await.unwrap();
+    let mut job = Job {
+        client: &other,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: libl.clone(),
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    cl_cmd(
+        &mut job,
+        format!("RUNSQL SQL('CREATE VARIABLE {lib}.GVX CHAR(1) DEFAULT ''Y''') COMMIT(*NONE)"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value(session.exec(&client, stmt).await.unwrap()),
+        [[Some("Y".to_string())]]
+    );
+}
+
+// The catalog's generation (catcache.rs), as4tainr's own mechanism with no
+// IBM i counterpart: a data area's change, which changes nothing the kept
+// catalog queries read, does not mark the catalog changed; an object's
+// attribute does. And a commit at repeatable read (commit level *ALL)
+// that changed the catalog is not refused because another job changed it
+// after the transaction began: pending changes become permanent at a
+// commit (IBM Docs, "Commit (COMMIT)", IBM i 7.5,
+// https://www.ibm.com/docs/api/v1/content/ssw_ibm_i_75/cl/commit.htm,
+// read 2026-12-26).
+#[tokio::test]
+async fn catalog_generation_moves_with_what_kept_queries_read() {
+    use as4tainr_core::commands::{Environment, Job};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    async fn generation(c: &Client) -> i64 {
+        c.query_one(
+            "SELECT n + (SELECT count(*) FROM as4tainr.catalog_late_bumps)
+               FROM as4tainr.catalog_generation",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let mut job = Job {
+        client: &client,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: vec![lib.clone()],
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    let crt = |n: &str| format!("CRTDTAARA DTAARA({lib}/{n}) TYPE(*CHAR) LEN(10)");
+    cl_cmd(&mut job, crt("GENA")).await.unwrap();
+    // In a transaction of its own (other tests move the generation at
+    // the same time): what the catalog_changed trigger notes.
+    let t = runtime::connect_db(&url).await.unwrap();
+    t.batch_execute("BEGIN").await.unwrap();
+    let n = t
+        .execute(
+            "UPDATE as4tainr.data_areas SET value = 'changed' WHERE library = $1 AND name = 'GENA'",
+            &[&lib],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let noted = |r: tokio_postgres::Row| r.get::<_, Option<String>>(0).unwrap_or_default();
+    let q = "SELECT current_setting('as4tainr.catalog_dirty', true)";
+    assert_eq!(noted(t.query_one(q, &[]).await.unwrap()), "");
+    let n = t
+        .execute(
+            "UPDATE as4tainr.objects SET attribute = attribute
+              WHERE library = $1 AND name = 'GENA' AND objtype = '*DTAARA'",
+            &[&lib],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_ne!(noted(t.query_one(q, &[]).await.unwrap()), "");
+    t.batch_execute("ROLLBACK").await.unwrap();
+    let g0 = generation(&client).await;
+    // A transaction at repeatable read begins; another job makes an
+    // object; the transaction changes an object's attribute and commits.
+    let rr = runtime::connect_db(&url).await.unwrap();
+    rr.batch_execute(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM as4tainr.objects",
+    )
+    .await
+    .unwrap();
+    cl_cmd(&mut job, crt("GENB")).await.unwrap();
+    let g1 = generation(&client).await;
+    assert!(g1 > g0, "{g1} {g0}");
+    rr.execute(
+        "UPDATE as4tainr.objects SET attribute = attribute
+          WHERE library = $1 AND name = 'GENA' AND objtype = '*DTAARA'",
+        &[&lib],
+    )
+    .await
+    .unwrap();
+    rr.batch_execute("COMMIT").await.unwrap();
+    let g2 = generation(&client).await;
+    assert!(g2 > g1, "{g2} {g1}");
+    // The next change moves it on from there.
+    cl_cmd(&mut job, crt("GENC")).await.unwrap();
+    assert!(generation(&client).await > g2);
+}
+
 /// Pointers (ILE RPG Reference: "Basing Pointer Data Type", BASED, %ADDR,
 /// pointer arithmetic, %ALLOC, %REALLOC, %STR, DEALLOC(N), and status
 /// 00222 "pointer or parameter error" for storage used through *NULL).
