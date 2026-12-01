@@ -533,6 +533,12 @@ impl Machine<'_> {
                 let (l, n) = (l.to_string(), n.to_string());
                 self.block(s.set_program(&n, &l))?;
             }
+            // Commit level *NONE: each change commits on its own without
+            // waiting for the disk, as the program's record operations
+            // do; a commitment definition's COMMIT still waits.
+            if level == "*NONE" {
+                self.block(s.commit_without_disk_wait())?;
+            }
             self.sql.session = Some(s);
         }
         Ok(self.sql.session.as_ref().unwrap())

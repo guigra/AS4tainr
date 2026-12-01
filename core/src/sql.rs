@@ -4482,6 +4482,21 @@ impl Session {
         Ok(())
     }
 
+    /// Commits of this session's own changes (outside commitment control)
+    /// do not wait for the disk: an RPG program's SQL changes with commit
+    /// level *NONE, like its record operations (rpg/mod.rs), reach disk
+    /// when the system decides, as CRTPF's FRCRATIO(*NONE) lets it (IBM
+    /// Docs, "Create Physical File (CRTPF)", Records to force a write
+    /// (FRCRATIO), IBM i 7.5,
+    /// https://www.ibm.com/docs/en/i/7.5.0?topic=ssw_ibm_i_75/cl/crtpf.htm,
+    /// read 2026-11-25).
+    pub async fn commit_without_disk_wait(&self) -> Result<()> {
+        self.client
+            .batch_execute("SET synchronous_commit TO off")
+            .await?;
+        Ok(())
+    }
+
     /// A session whose statements run under a commitment definition (a
     /// program with a commit level other than *NONE).
     pub async fn open_in(
