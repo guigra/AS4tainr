@@ -280,8 +280,7 @@ pub struct Caller<'a> {
 
 /// Has any file trigger programs? (Statements skip the work otherwise.)
 pub async fn any(client: &Client) -> bool {
-    client
-        .query_typed_one("SELECT as4tainr_svc.any_pftrg()", &[])
+    crate::catcache::query_typed_one(client, "SELECT as4tainr_svc.any_pftrg()", &[])
         .await
         .map(|r| r.get(0))
         .unwrap_or(false)

@@ -601,16 +601,16 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
         (&names, Type::TEXT_ARRAY),
         (&all_words, Type::TEXT_ARRAY),
     ];
-    let rows = client
-        .query_typed(
-            "WITH nf AS (SELECT name FROM as4tainr.files
+    let rows = crate::catcache::query_typed(
+        client,
+        "WITH nf AS (SELECT name FROM as4tainr.files
                           WHERE library = ANY($1) AND (name = ANY($3) OR upper(sql_name) = ANY($3)))
              SELECT DISTINCT name, alias FROM as4tainr.file_fields
               WHERE library = ANY($1) AND alias IS NOT NULL AND alias <> name AND name = ANY($2)
                 AND (NOT EXISTS (SELECT 1 FROM nf) OR file IN (SELECT name FROM nf))",
-            &params,
-        )
-        .await?;
+        &params,
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(sql.to_string());
     }
@@ -626,22 +626,22 @@ async fn system_column_names(client: &Client, libl: &[String], sql: &str) -> Res
             .or_insert(Some(a));
     }
     // A name that is some file's own column (SQL name) stays as it is.
-    let real: Vec<String> = client
-        .query_typed(
-            "WITH nf AS (SELECT name FROM as4tainr.files
+    let real: Vec<String> = crate::catcache::query_typed(
+        client,
+        "WITH nf AS (SELECT name FROM as4tainr.files
                           WHERE library = ANY($1) AND (name = ANY($3) OR upper(sql_name) = ANY($3)))
              SELECT DISTINCT coalesce(alias, name) FROM as4tainr.file_fields
               WHERE library = ANY($1) AND coalesce(alias, name) = ANY($2)
                 AND (NOT EXISTS (SELECT 1 FROM nf) OR file IN (SELECT name FROM nf))",
-            &params,
-        )
-        .await?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect();
+        &params,
+    )
+    .await?
+    .into_iter()
+    .map(|r| r.get(0))
+    .collect();
     // Nor do names of files and libraries.
-    let objects: Vec<String> = client
-        .query_typed(
+    let objects: Vec<String> = crate::catcache::query_typed(
+            client,
             "SELECT DISTINCT name FROM as4tainr.objects
               WHERE (library = ANY($1) AND objtype = '*FILE' OR objtype = '*LIB') AND name = ANY($2)",
             &[(&libl, Type::TEXT_ARRAY), (&names, Type::TEXT_ARRAY)],
@@ -895,24 +895,24 @@ pub async fn insert_columns(client: &Client, libl: &[String], name: &str) -> Res
         None => (libl.to_vec(), name.to_string()),
     };
     for l in &libs {
-        let alias = client
-            .query_opt(
-                "SELECT 1 FROM as4tainr.sql_aliases a JOIN as4tainr.objects o
+        let alias = crate::catcache::query_opt(
+            client,
+            "SELECT 1 FROM as4tainr.sql_aliases a JOIN as4tainr.objects o
                     ON o.library = a.target_library AND o.name = a.target_file
                    AND o.objtype = '*FILE' AND o.attribute = 'PF-SRC'
                  WHERE a.library = $1 AND a.name = $2",
-                &[l, &file],
-            )
-            .await?;
+            &[l, &file],
+        )
+        .await?;
         // A source file named itself (its first member: verify12
         // n12_ins_file).
-        let source = client
-            .query_opt(
-                "SELECT 1 FROM as4tainr.objects WHERE library = $1 AND name = $2
+        let source = crate::catcache::query_opt(
+            client,
+            "SELECT 1 FROM as4tainr.objects WHERE library = $1 AND name = $2
                     AND objtype = '*FILE' AND attribute = 'PF-SRC'",
-                &[l, &file],
-            )
-            .await?;
+            &[l, &file],
+        )
+        .await?;
         if alias.is_some() || source.is_some() {
             return Ok(vec!["srcseq".into(), "srcdat".into(), "srcdta".into()]);
         }
@@ -4452,6 +4452,12 @@ pub struct Session {
     /// NUMERIC, BINARY, GRAPHIC, CLOB, DECFLOAT): one more query per
     /// statement, for clients that show the types (Mapepire).
     pub describe_types: bool,
+    /// The catalog queries of its statements, kept while the catalog does
+    /// not change (catcache.rs).
+    catcache: std::sync::Arc<std::sync::Mutex<crate::catcache::QueryCache>>,
+    /// Keep them or not, whatever AS4TAINR_SQL_CATALOG_CACHE says
+    /// (`set_catalog_cache`); None: as it says.
+    catalog_cache: Option<bool>,
 }
 
 impl Session {
@@ -4530,6 +4536,8 @@ impl Session {
             libraries: catalog::list_libraries(client).await?,
             libl: libl.to_vec(),
             describe_types: false,
+            catcache: Default::default(),
+            catalog_cache: None,
         })
     }
 
@@ -4554,6 +4562,17 @@ impl Session {
         Ok(())
     }
 
+    /// Keep this session's catalog queries (`Some(true)`), never keep them
+    /// (`Some(false)`), or follow AS4TAINR_SQL_CATALOG_CACHE (`None`).
+    pub fn set_catalog_cache(&mut self, on: Option<bool>) {
+        self.catalog_cache = on;
+    }
+
+    /// How many catalog queries the session keeps now (catcache.rs).
+    pub fn cached_queries(&self) -> usize {
+        self.catcache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
     /// Run one statement (host variables already in it as literals).
     /// `catalog_client` reads file descriptions (INSERT without columns).
     pub async fn exec(&self, catalog_client: &Client, sql: &str) -> Result<Exec> {
@@ -4572,77 +4591,119 @@ impl Session {
         sql: &str,
         lock: Option<LockWait<'_>>,
     ) -> Result<Exec> {
-        // The global variables and the rewrite of the statement as it is
-        // are asked together (one round trip's wait); the rewrite counts
-        // when no variable changed the statement, else it is done again
-        // on the new text, as one after the other would.
-        let (substituted, early, locked) = futures_util::future::join3(
-            crate::sqlvar::substitute(catalog_client, &self.libl, sql),
-            crate::temporal::rewrite(catalog_client, &self.libl, sql),
-            async {
-                match &lock {
-                    Some(l) => crate::objlock::sql_lock_probe(catalog_client, l.stmt).await,
-                    None => Ok(false),
-                }
-            },
-        )
-        .await;
-        let (substituted, early) = match (locked?, &lock) {
-            (true, Some(l)) => {
-                crate::objlock::sql_tables_wait(catalog_client, l.stmt, l.libl, l.owner, l.wait)
-                    .await?;
-                let substituted =
-                    crate::sqlvar::substitute(catalog_client, &self.libl, sql).await?;
-                let early = crate::temporal::rewrite(catalog_client, &self.libl, sql).await;
-                (substituted, early)
+        // With the catalog cache on (the default), the catalog's
+        // generation and whether any job holds an object lock are asked
+        // first (one round trip's wait), and the statement's catalog
+        // queries then come from the session's cache when the catalog has
+        // not changed since they were kept (catcache.rs): a statement run
+        // again takes no round trip for them. With it off
+        // (AS4TAINR_SQL_CATALOG_CACHE=off), the lock probe goes with the
+        // global variables and the rewrite of the statement as it is, all
+        // three together, as before the cache.
+        let probe = async {
+            match &lock {
+                Some(l) => crate::objlock::sql_lock_probe(catalog_client, l.stmt).await,
+                None => Ok(false),
             }
-            _ => (substituted?, early),
         };
-        let sql = &if substituted == sql {
-            early?
+        let caching = match self.catalog_cache {
+            Some(on) => on,
+            None => crate::catcache::enabled()?,
+        };
+        let (mut generation, locked, mut first) = if caching {
+            let (generation, locked) =
+                futures_util::future::join(crate::catcache::generation(catalog_client), probe)
+                    .await;
+            (generation?, locked, None)
         } else {
-            crate::temporal::rewrite(catalog_client, &self.libl, &substituted).await?
+            let (substituted, early, locked) = futures_util::future::join3(
+                crate::sqlvar::substitute(catalog_client, &self.libl, sql),
+                crate::temporal::rewrite(catalog_client, &self.libl, sql),
+                probe,
+            )
+            .await;
+            (None, locked, Some((substituted, early)))
         };
-        // Column types change a division's value; for +, - and * only
-        // the described type, which Mapepire shows (describe_types).
-        let types = if self.describe_types || needs_column_types(sql) {
-            numeric_columns(catalog_client, &self.libl, sql).await
-        } else {
-            Default::default()
-        };
-        let t = translate_typed(sql, &|n| self.libraries.iter().any(|l| l == n), types)?;
-        // The system column names, the source files the statement names
-        // and, for a change outside commitment control, whether any file
-        // has trigger programs are asked together (one round trip's wait).
-        // The source files found in the translated text count when the
-        // column names and an INSERT's column list left it as it was, else
-        // they are looked for again in the new text.
-        let change_alone = self.cmt.is_none() && t.kind != Kind::Query;
-        let (named, early_sources, any) = futures_util::future::join3(
-            system_column_names(catalog_client, &self.libl, &t.sql),
-            crate::source::sql_sources(catalog_client, &self.libl, &t.sql),
-            async { change_alone && crate::pftrg::any(catalog_client).await },
-        )
-        .await;
-        let mut text = named?;
-        if let Some((target, at)) = &t.insert_needs_columns {
-            let name = if target.contains('.') {
-                target
-                    .replace('"', "")
-                    .replace('.', "/")
-                    .to_ascii_uppercase()
-            } else {
-                target.to_ascii_uppercase()
-            };
-            let cols = insert_columns(catalog_client, &self.libl, &name).await?;
-            text.insert_str(*at, &format!(" ({})", cols.join(", ")));
+        if let (true, Some(l)) = (locked?, &lock) {
+            crate::objlock::sql_tables_wait(catalog_client, l.stmt, l.libl, l.owner, l.wait)
+                .await?;
+            // The catalog as it is after the wait.
+            first = None;
+            if caching {
+                generation = crate::catcache::generation(catalog_client).await?;
+            }
         }
-        // Source files the statement names: views of their first members.
-        let sources = if text == t.sql {
-            early_sources?
-        } else {
-            crate::source::sql_sources(catalog_client, &self.libl, &text).await?
-        };
+        let cache = crate::catcache::Ctx::new(&self.catcache, catalog_client, generation);
+        // Boxed: the preparation's future inline would make every caller's
+        // future (and a debug build's stack) larger.
+        let (t, mut text, sources, any) = crate::catcache::scope(
+            cache,
+            Box::pin(async {
+                // The global variables and the rewrite of the statement as it
+                // is are asked together (one round trip's wait); the rewrite
+                // counts when no variable changed the statement, else it is
+                // done again on the new text, as one after the other would.
+                let (substituted, early) = match first {
+                    Some(f) => f,
+                    None => {
+                        futures_util::future::join(
+                            crate::sqlvar::substitute(catalog_client, &self.libl, sql),
+                            crate::temporal::rewrite(catalog_client, &self.libl, sql),
+                        )
+                        .await
+                    }
+                };
+                let substituted = substituted?;
+                let sql = &if substituted == sql {
+                    early?
+                } else {
+                    crate::temporal::rewrite(catalog_client, &self.libl, &substituted).await?
+                };
+                // Column types change a division's value; for +, - and * only
+                // the described type, which Mapepire shows (describe_types).
+                let types = if self.describe_types || needs_column_types(sql) {
+                    numeric_columns(catalog_client, &self.libl, sql).await
+                } else {
+                    Default::default()
+                };
+                let t = translate_typed(sql, &|n| self.libraries.iter().any(|l| l == n), types)?;
+                // The system column names, the source files the statement
+                // names and, for a change outside commitment control, whether
+                // any file has trigger programs are asked together (one round
+                // trip's wait). The source files found in the translated text
+                // count when the column names and an INSERT's column list left
+                // it as it was, else they are looked for again in the new text.
+                let change_alone = self.cmt.is_none() && t.kind != Kind::Query;
+                let (named, early_sources, any) = futures_util::future::join3(
+                    system_column_names(catalog_client, &self.libl, &t.sql),
+                    crate::source::sql_sources(catalog_client, &self.libl, &t.sql),
+                    async { change_alone && crate::pftrg::any(catalog_client).await },
+                )
+                .await;
+                let mut text = named?;
+                if let Some((target, at)) = &t.insert_needs_columns {
+                    let name = if target.contains('.') {
+                        target
+                            .replace('"', "")
+                            .replace('.', "/")
+                            .to_ascii_uppercase()
+                    } else {
+                        target.to_ascii_uppercase()
+                    };
+                    let cols = insert_columns(catalog_client, &self.libl, &name).await?;
+                    text.insert_str(*at, &format!(" ({})", cols.join(", ")));
+                }
+                // Source files the statement names: views of their first
+                // members.
+                let sources = if text == t.sql {
+                    early_sources?
+                } else {
+                    crate::source::sql_sources(catalog_client, &self.libl, &text).await?
+                };
+                Ok::<_, anyhow::Error>((t, text, sources, any))
+            }),
+        )
+        .await?;
         if !sources.is_empty() {
             let on: &Client = match &self.cmt {
                 Some(d) => &d.client,

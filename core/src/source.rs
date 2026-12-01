@@ -759,16 +759,16 @@ pub async fn sql_sources(client: &Client, libl: &[String], sql: &str) -> Result<
     let names: Vec<String> = cands.iter().map(|c| c.2.clone()).collect();
     let mut libs_all: Vec<String> = libl.to_vec();
     libs_all.extend(cands.iter().filter_map(|c| c.1.clone()));
-    let files: Vec<(String, String, String)> = client
-        .query_typed(
-            "SELECT library, name, attribute FROM as4tainr.objects
+    let files: Vec<(String, String, String)> = crate::catcache::query_typed(
+        client,
+        "SELECT library, name, attribute FROM as4tainr.objects
               WHERE objtype = '*FILE' AND name = ANY($1) AND library = ANY($2)",
-            &[(&names, Type::TEXT_ARRAY), (&libs_all, Type::TEXT_ARRAY)],
-        )
-        .await?
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
-        .collect();
+        &[(&names, Type::TEXT_ARRAY), (&libs_all, Type::TEXT_ARRAY)],
+    )
+    .await?
+    .iter()
+    .map(|r| (r.get(0), r.get(1), r.get(2)))
+    .collect();
     if !files.iter().any(|f| f.2 == "PF-SRC") {
         return Ok(out);
     }
@@ -792,15 +792,15 @@ pub async fn sql_sources(client: &Client, libl: &[String], sql: &str) -> Result<
             o.spans.extend(span);
             continue;
         }
-        let member: String = client
-            .query_opt(
-                "SELECT member FROM as4tainr.source_members WHERE library=$1 AND file=$2
+        let member: String = crate::catcache::query_opt(
+            client,
+            "SELECT member FROM as4tainr.source_members WHERE library=$1 AND file=$2
                   ORDER BY added, member LIMIT 1",
-                &[&l, &file],
-            )
-            .await?
-            .map(|r| r.get(0))
-            .unwrap_or_default();
+            &[&l, &file],
+        )
+        .await?
+        .map(|r| r.get(0))
+        .unwrap_or_default();
         out.push(SqlSource {
             spans: span.into_iter().collect(),
             view,

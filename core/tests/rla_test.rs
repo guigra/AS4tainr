@@ -2566,6 +2566,84 @@ CREATE TABLE {lib}.OBJS AS (SELECT OBJNAME, OBJTYPE, CURRENT TIMESTAMP AS TS FRO
     );
 }
 
+/// A statement's catalog queries are kept by its SQL session and asked
+/// again once the catalog changes, by another job or by this one: a global
+/// variable created after a statement failed on its name is found when the
+/// same statement runs again. Expected values: a global variable not SET
+/// in a job has its DEFAULT there (PUB400, IBM i 7.5, verify30 w30_dft);
+/// a name that is neither a column nor a variable is SQL0206.
+#[tokio::test]
+async fn sql_catalog_queries_kept_until_the_catalog_changes() {
+    use as4tainr_core::commands::{Environment, Job};
+    use as4tainr_core::sql::{self, Exec};
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    let libl = vec![lib.clone()];
+    // Off (as with AS4TAINR_SQL_CATALOG_CACHE=off), nothing is kept.
+    let mut session = sql::Session::open(&client, &url, &libl).await.unwrap();
+    session.set_catalog_cache(Some(false));
+    let plain = "SELECT CUSNO FROM CUSTMAST ORDER BY CUSNO FETCH FIRST 1 ROW ONLY";
+    session.exec(&client, plain).await.unwrap();
+    assert_eq!(session.cached_queries(), 0);
+    session.set_catalog_cache(Some(true));
+    let value = |r: Exec| match r {
+        Exec::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let first = value(session.exec(&client, plain).await.unwrap());
+    let kept = session.cached_queries();
+    assert!(kept > 0, "the statement's catalog queries are kept");
+    assert_eq!(value(session.exec(&client, plain).await.unwrap()), first);
+    assert_eq!(
+        session.cached_queries(),
+        kept,
+        "run again from what was kept"
+    );
+    // Another job creates the variable.
+    let stmt = "SELECT GVX FROM CUSTMAST ORDER BY CUSNO FETCH FIRST 1 ROW ONLY";
+    let e = session.exec(&client, stmt).await.unwrap_err().to_string();
+    assert!(e.contains("SQL0206"), "{e}");
+    let env = Environment {
+        database_url: url.clone(),
+    };
+    let other = runtime::connect_db(&url).await.unwrap();
+    let runsql = |s: String| format!("RUNSQL SQL('{}') COMMIT(*NONE)", s.replace('\'', "''"));
+    let job = |c| Job {
+        client: c,
+        env: &env,
+        user: "QSECOFR".into(),
+        curlib: Some(lib.clone()),
+        libl: libl.clone(),
+        display: None,
+        id: None,
+        calls: Default::default(),
+    };
+    cl_cmd(
+        &mut job(&other),
+        runsql(format!("CREATE VARIABLE {lib}.GVX CHAR(1) DEFAULT 'Y'")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value(session.exec(&client, stmt).await.unwrap()),
+        [[Some("Y".to_string())]]
+    );
+    // This job creates one, on the catalog connection itself.
+    let stmt = "SELECT GVY FROM CUSTMAST ORDER BY CUSNO FETCH FIRST 1 ROW ONLY";
+    let e = session.exec(&client, stmt).await.unwrap_err().to_string();
+    assert!(e.contains("SQL0206"), "{e}");
+    cl_cmd(
+        &mut job(&client),
+        runsql(format!("CREATE VARIABLE {lib}.GVY CHAR(1) DEFAULT 'Z'")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value(session.exec(&client, stmt).await.unwrap()),
+        [[Some("Z".to_string())]]
+    );
+}
+
 /// Pointers (ILE RPG Reference: "Basing Pointer Data Type", BASED, %ADDR,
 /// pointer arithmetic, %ALLOC, %REALLOC, %STR, DEALLOC(N), and status
 /// 00222 "pointer or parameter error" for storage used through *NULL).
