@@ -4546,8 +4546,21 @@ impl Session {
     /// Run one statement (host variables already in it as literals).
     /// `catalog_client` reads file descriptions (INSERT without columns).
     pub async fn exec(&self, catalog_client: &Client, sql: &str) -> Result<Exec> {
-        let sql = &crate::sqlvar::substitute(catalog_client, &self.libl, sql).await?;
-        let sql = &crate::temporal::rewrite(catalog_client, &self.libl, sql).await?;
+        // The global variables and the rewrite of the statement as it is
+        // are asked together (one round trip's wait); the rewrite counts
+        // when no variable changed the statement, else it is done again
+        // on the new text, as one after the other would.
+        let (substituted, early) = futures_util::future::join(
+            crate::sqlvar::substitute(catalog_client, &self.libl, sql),
+            crate::temporal::rewrite(catalog_client, &self.libl, sql),
+        )
+        .await;
+        let substituted = substituted?;
+        let sql = &if substituted == sql {
+            early?
+        } else {
+            crate::temporal::rewrite(catalog_client, &self.libl, &substituted).await?
+        };
         // Column types change a division's value; for +, - and * only
         // the described type, which Mapepire shows (describe_types).
         let types = if self.describe_types || needs_column_types(sql) {
@@ -4556,7 +4569,20 @@ impl Session {
             Default::default()
         };
         let t = translate_typed(sql, &|n| self.libraries.iter().any(|l| l == n), types)?;
-        let mut text = system_column_names(catalog_client, &self.libl, &t.sql).await?;
+        // The system column names, the source files the statement names
+        // and, for a change outside commitment control, whether any file
+        // has trigger programs are asked together (one round trip's wait).
+        // The source files found in the translated text count when the
+        // column names and an INSERT's column list left it as it was, else
+        // they are looked for again in the new text.
+        let change_alone = self.cmt.is_none() && t.kind != Kind::Query;
+        let (named, early_sources, any) = futures_util::future::join3(
+            system_column_names(catalog_client, &self.libl, &t.sql),
+            crate::source::sql_sources(catalog_client, &self.libl, &t.sql),
+            async { change_alone && crate::pftrg::any(catalog_client).await },
+        )
+        .await;
+        let mut text = named?;
         if let Some((target, at)) = &t.insert_needs_columns {
             let name = if target.contains('.') {
                 target
@@ -4570,7 +4596,11 @@ impl Session {
             text.insert_str(*at, &format!(" ({})", cols.join(", ")));
         }
         // Source files the statement names: views of their first members.
-        let sources = crate::source::sql_sources(catalog_client, &self.libl, &text).await?;
+        let sources = if text == t.sql {
+            early_sources?
+        } else {
+            crate::source::sql_sources(catalog_client, &self.libl, &text).await?
+        };
         if !sources.is_empty() {
             let on: &Client = match &self.cmt {
                 Some(d) => &d.client,
@@ -4585,16 +4615,14 @@ impl Session {
             if t.kind == Kind::Query {
                 return self.exec_on(&self.client, &t, text).await;
             }
-            // A change: committed when its trigger programs (if any) end
-            // normally.
-            // BEGIN and the trigger program check go out together, in that
-            // order, on the same connection (one round trip's wait).
-            let (begin, any) = futures_util::future::join(
-                self.client.batch_execute("BEGIN"),
-                crate::pftrg::any(&self.client),
-            )
-            .await;
-            begin?;
+            // A change with no file trigger programs anywhere runs on its
+            // own: one statement, done or not as a whole, as PostgreSQL
+            // runs any statement outside a transaction block.
+            if !any {
+                return self.exec_on_in(&self.client, &t, text, false).await;
+            }
+            // A change: committed when its trigger programs end normally.
+            self.client.batch_execute("BEGIN").await?;
             let data = crate::runtime::DataSession::Sql(self.client.clone());
             let (r, keep) = self
                 .exec_change(data, catalog_client, &t, &text, false, Some(any))
@@ -4770,6 +4798,19 @@ impl Session {
 
     async fn exec_on(&self, client: &Client, t: &Translated, text: String) -> Result<Exec> {
         let in_tx = t.kind != Kind::Query || self.cmt.is_some();
+        self.exec_on_in(client, t, text, in_tx).await
+    }
+
+    /// [`exec_on`](Self::exec_on), saying whether the statement runs in a
+    /// transaction block (`in_tx`: a change's own one, or commitment
+    /// control's).
+    async fn exec_on_in(
+        &self,
+        client: &Client,
+        t: &Translated,
+        text: String,
+        in_tx: bool,
+    ) -> Result<Exec> {
         let text = db2_datetime_literals(client, text, in_tx).await;
         if t.kind == Kind::Query {
             let stmt = client
