@@ -1,0 +1,9 @@
+# READE and READPE whose next record's key does not match, and where the
+# file is after each kind of end of file (read after a CHAIN that finds no
+# record, which leaves the file where it was: native239); one batch.
+# Run: GOLDEN_LIB=<library> GOLDEN_HOME=/home/<user> tools/golden/golden.sh -l tools/golden/native240.txt -f tools/golden/native240
+n240_src|!system -q "DLTF FILE(@LIB@/GN58PF)"; system -q "CRTSRCPF FILE(@LIB@/GN58SRC) RCDLEN(92)"; system -q "ADDPFM FILE(@LIB@/GN58SRC) MBR(GN58PF) SRCTYPE(PF)"; system "CPYFRMSTMF FROMSTMF('@HOME@/gld/gn58pf.pf') TOMBR('/QSYS.LIB/@LIB@.LIB/GN58SRC.FILE/GN58PF.MBR') MBROPT(*REPLACE)"
+n240_crtpf|!system -s "CRTPF FILE(@LIB@/GN58PF) SRCFILE(@LIB@/GN58SRC)"
+n240_rows|RUNSQL SQL('INSERT INTO @LIB@/GN58PF VALUES(1, 2, ''Beta'', -3.25, X''0000''), (2, 1, ''Delta'', 99999.99, X''C1C2''), (1, 1, ''Alpha'', 10.50, X''C1C2''), (3, 1, ''Echo'', 1, X''4040''), (1, 3, ''Gamma'', 0, X''FFFF'')') COMMIT(*NONE)
+n240_crt_re|!system -s "CRTSQLRPGI OBJ(@LIB@/GN240RE) SRCSTMF('@HOME@/gld/gn240re.rpgle') COMMIT(*NONE) OBJTYPE(*PGM)"
+n240_re|!cd @HOME@/gld && rm -f gn1.out && system "CALL PGM(@LIB@/GN240RE)"; cat gn1.out; rm -f gn1.out

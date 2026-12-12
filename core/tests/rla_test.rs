@@ -548,7 +548,8 @@ dsply ('GT2 RPE2 ' + %trim(NAME));
 
 /// After READ, READP, READE or READPE reaches end of file, no read finds a
 /// record, in either direction, until SETLL, SETGT or CHAIN positions the
-/// file again. Expected values: PUB400, IBM i 7.5, 2026-12-12
+/// file again; a CHAIN that finds no record leaves the file where it was
+/// (case F). Expected values: PUB400, IBM i 7.5, 2026-12-12
 /// (tools/golden/native238 n238_rd in the native fork, with this file, its
 /// rows in this order and this program, its lines written with DSPLY
 /// here); ILE RPG Reference, "READ (Read a Record)", IBM i 7.5,
@@ -744,6 +745,18 @@ enddo;
 chain kOrd GN58PF;
 read GN58PF;
 show('E CHAIN READ');
+// F. CHAIN that finds no record, then READ and READP.
+kOrd = 9;
+chain kOrd GN58PF;
+read GN58PF;
+show('F READ');
+chain kOrd GN58PF;
+readp GN58PF;
+show('F READP');
+kOrd = 0;
+chain kOrd GN58PF;
+read GN58PF;
+show('F READ0');
 *inlr = *on;
 
 // What the last read found: a record, or end of file.
@@ -796,6 +809,245 @@ end-proc;
             "E SETLL READ 2 1",
             "E SETGT READP 2 1",
             "E CHAIN READ 3 1",
+            "F READ EOF",
+            "F READP 3 1",
+            "F READ0 EOF",
+        ]
+    );
+}
+
+/// A CHAIN that finds no record leaves the file where it was, and under an
+/// end of file where the file is beneath it: after READ's end of file the
+/// end, after READP's the start, after READE or READPE found no more
+/// records the last record read; a read without positioning the file
+/// again goes on from there, not from the key. Expected values: PUB400,
+/// IBM i 7.5, 2026-12-12, with this file and its rows in this order:
+/// tools/golden/native240 n240_re in the native fork (its cases C, D, F,
+/// G and H, the lines written with DSPLY here) and native239 n239_ch (its
+/// first four reads); ILE RPG Reference, "CHAIN (Random Retrieval from a
+/// File)", IBM i 7.5,
+/// https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/zzchain.htm, read
+/// 2026-12-12 (the file must be positioned again before a read: what a
+/// read does without it is what IBM i 7.5 does).
+#[tokio::test]
+async fn a_chain_that_finds_no_record_leaves_the_file_where_it_was() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (mut client, lib) = setup(&url).await;
+    let dds = r#"     A                                      UNIQUE
+     A          R GN58FMT
+     A            ORD            3S 0
+     A            LIN            3P 0
+     A            NAME          10A
+     A            AMT            7P 2
+     A            HX             2H
+     A          K ORD
+     A          K LIN
+"#;
+    let pf = dds::parse_pf("GN58PF", dds).unwrap();
+    catalog::create_physical_file(&mut client, &lib, &pf)
+        .await
+        .unwrap();
+    let mut f = open(&client, &lib, "GN58PF").await;
+    for (ord, lin, name, amt, hx) in [
+        ("1", "2", "Beta", "-3.25", "0000"),
+        ("2", "1", "Delta", "99999.99", "C1C2"),
+        ("1", "1", "Alpha", "10.50", "C1C2"),
+        ("3", "1", "Echo", "1", "4040"),
+        ("1", "3", "Gamma", "0", "FFFF"),
+    ] {
+        let rec: rla::Record = [
+            ("ORD", ord),
+            ("LIN", lin),
+            ("NAME", name),
+            ("AMT", amt),
+            ("HX", hx),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        f.write(&client, &rec).await.unwrap();
+    }
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "CHAINNF".into(),
+        r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f GN58PF keyed;
+dcl-s kOrd zoned(3 : 0);
+dcl-s kNo zoned(3 : 0) inz(0);
+
+// C. READE of key 1 to its end (the next record is 2 1).
+kOrd = 1;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('C CH READ');
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('C CH READP');
+
+// D. READE of key 3 to the end of the file.
+kOrd = 3;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+reade kOrd GN58PF;
+show('D READE');
+chain kNo GN58PF;
+readp GN58PF;
+show('D CH READP');
+
+// F. READPE of key 1 to its start (no record before).
+kOrd = 1;
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('F CH READ');
+
+// G. READPE of key 2 to its start (the record before is 1 3).
+kOrd = 2;
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('G CH READ');
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('G CH READP');
+
+// H. READ and READP to the end and the start, then a CHAIN that finds no
+// record.
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('H READ CH READP');
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('H READP CH READ');
+*inlr = *on;
+
+dcl-proc show;
+  dcl-pi *n;
+    label varchar(20) const;
+  end-pi;
+  if %eof(GN58PF);
+    dsply (label + ' EOF');
+  else;
+    dsply (label + ' ' + %char(ORD) + ' ' + %char(LIN));
+  endif;
+end-proc;
+"#
+        .into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "C CH READ 2 1",
+            "C CH READP 1 2",
+            "D READE EOF",
+            "D CH READP 2 1",
+            "F CH READ 1 2",
+            "G CH READ 3 1",
+            "G CH READP 1 3",
+            "H READ CH READP 3 1",
+            "H READP CH READ 1 1",
+        ]
+    );
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "CHAINNF2".into(),
+        r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f GN58PF keyed;
+dcl-s kOrd zoned(3 : 0);
+dcl-s kLin packed(3 : 0);
+
+kOrd = 0;
+chain kOrd GN58PF;
+read GN58PF;
+show('LOW READ');
+chain kOrd GN58PF;
+readp GN58PF;
+show('LOW READP');
+
+kOrd = 1;
+kLin = 5;
+chain (kOrd : kLin) GN58PF;
+read GN58PF;
+show('MID READ');
+chain (kOrd : kLin) GN58PF;
+readp GN58PF;
+show('MID READP');
+*inlr = *on;
+
+dcl-proc show;
+  dcl-pi *n;
+    label varchar(20) const;
+  end-pi;
+  if %eof(GN58PF);
+    dsply (label + ' EOF');
+  else;
+    dsply (label + ' ' + %char(ORD) + ' ' + %char(LIN));
+  endif;
+end-proc;
+"#
+        .into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "LOW READ 1 1",
+            "LOW READP EOF",
+            "MID READ 1 1",
+            "MID READP EOF",
         ]
     );
 }

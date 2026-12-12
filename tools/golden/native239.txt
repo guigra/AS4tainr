@@ -1,0 +1,9 @@
+# CHAIN that finds no record, then a read: a missing key before the
+# first record, between records and after the last (native238 n238_rd
+# case F had two of them); one batch, one connection.
+# Run: GOLDEN_LIB=<library> GOLDEN_HOME=/home/<user> tools/golden/golden.sh -l tools/golden/native239.txt -f tools/golden/native239
+n239_src|!system -q "DLTF FILE(@LIB@/GN58PF)"; system -q "CRTSRCPF FILE(@LIB@/GN58SRC) RCDLEN(92)"; system -q "ADDPFM FILE(@LIB@/GN58SRC) MBR(GN58PF) SRCTYPE(PF)"; system "CPYFRMSTMF FROMSTMF('@HOME@/gld/gn58pf.pf') TOMBR('/QSYS.LIB/@LIB@.LIB/GN58SRC.FILE/GN58PF.MBR') MBROPT(*REPLACE)"
+n239_crtpf|!system -s "CRTPF FILE(@LIB@/GN58PF) SRCFILE(@LIB@/GN58SRC)"
+n239_rows|RUNSQL SQL('INSERT INTO @LIB@/GN58PF VALUES(1, 2, ''Beta'', -3.25, X''0000''), (2, 1, ''Delta'', 99999.99, X''C1C2''), (1, 1, ''Alpha'', 10.50, X''C1C2''), (3, 1, ''Echo'', 1, X''4040''), (1, 3, ''Gamma'', 0, X''FFFF'')') COMMIT(*NONE)
+n239_crt_ch|!system -s "CRTSQLRPGI OBJ(@LIB@/GN239CH) SRCSTMF('@HOME@/gld/gn239ch.rpgle') COMMIT(*NONE) OBJTYPE(*PGM)"
+n239_ch|!cd @HOME@/gld && rm -f gn1.out && system "CALL PGM(@LIB@/GN239CH)"; cat gn1.out; rm -f gn1.out
