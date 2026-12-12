@@ -1052,6 +1052,325 @@ end-proc;
     );
 }
 
+/// READE and READPE read the next record (or the one before) only when its
+/// key is the search argument; else end of file, with the record whose key
+/// differs passed (a read after a CHAIN that finds no record goes on after
+/// it), unless READEs (READPEs) of the same key read records just before:
+/// then the file stays on the last one. Expected values: PUB400, IBM i
+/// 7.5, 2026-12-12, with this file and its rows in this order:
+/// tools/golden/native240 n240_re and native239 n239_ch in the native fork
+/// (these programs, their lines written with DSPLY here); ILE RPG
+/// Reference, "READE (Read Equal Key)", IBM i 7.5,
+/// https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/zzreade.htm, read
+/// 2026-12-12.
+#[tokio::test]
+async fn reade_reads_the_next_record_only_when_its_key_is_the_search_argument() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (mut client, lib) = setup(&url).await;
+    let dds = r#"     A                                      UNIQUE
+     A          R GN58FMT
+     A            ORD            3S 0
+     A            LIN            3P 0
+     A            NAME          10A
+     A            AMT            7P 2
+     A            HX             2H
+     A          K ORD
+     A          K LIN
+"#;
+    let pf = dds::parse_pf("GN58PF", dds).unwrap();
+    catalog::create_physical_file(&mut client, &lib, &pf)
+        .await
+        .unwrap();
+    let mut f = open(&client, &lib, "GN58PF").await;
+    for (ord, lin, name, amt, hx) in [
+        ("1", "2", "Beta", "-3.25", "0000"),
+        ("2", "1", "Delta", "99999.99", "C1C2"),
+        ("1", "1", "Alpha", "10.50", "C1C2"),
+        ("3", "1", "Echo", "1", "4040"),
+        ("1", "3", "Gamma", "0", "FFFF"),
+    ] {
+        let rec: rla::Record = [
+            ("ORD", ord),
+            ("LIN", lin),
+            ("NAME", name),
+            ("AMT", amt),
+            ("HX", hx),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        f.write(&client, &rec).await.unwrap();
+    }
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "READENK".into(),
+        r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f GN58PF keyed;
+dcl-s kOrd zoned(3 : 0);
+dcl-s kNo zoned(3 : 0) inz(0);
+
+// A. Right after the open: READE of key 2 (the next record is 1 1).
+kOrd = 2;
+reade kOrd GN58PF;
+show('A READE2');
+chain kNo GN58PF;
+read GN58PF;
+show('A CH READ');
+
+// B. On 1 1: READE of key 2 (the next record is 1 2).
+setll *loval GN58PF;
+read GN58PF;
+reade kOrd GN58PF;
+show('B READE2');
+chain kNo GN58PF;
+read GN58PF;
+show('B CH READ');
+
+// C. READE of key 1 to its end (the next record is 2 1).
+kOrd = 1;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('C CH READ');
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('C CH READP');
+
+// D. READE of key 3 to the end of the file.
+kOrd = 3;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+reade kOrd GN58PF;
+show('D READE');
+chain kNo GN58PF;
+readp GN58PF;
+show('D CH READP');
+
+// E. On 1 3: READPE of key 2 (the record before is 1 2).
+kOrd = 1;
+setgt kOrd GN58PF;
+readp GN58PF;
+kOrd = 2;
+readpe kOrd GN58PF;
+show('E READPE2');
+chain kNo GN58PF;
+readp GN58PF;
+show('E CH READP');
+
+// F. READPE of key 1 to its start (no record before).
+kOrd = 1;
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('F CH READ');
+
+// G. READPE of key 2 to its start (the record before is 1 3).
+kOrd = 2;
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('G CH READ');
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('G CH READP');
+
+// H. READ and READP to the end and the start, then a CHAIN that finds no
+// record.
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+chain kNo GN58PF;
+readp GN58PF;
+show('H READ CH READP');
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+chain kNo GN58PF;
+read GN58PF;
+show('H READP CH READ');
+
+// I. SETLL to a key, then READE of another key (the next record is 2 1).
+kOrd = 2;
+setll kOrd GN58PF;
+kOrd = 3;
+reade kOrd GN58PF;
+show('I READE3');
+chain kNo GN58PF;
+read GN58PF;
+show('I CH READ');
+*inlr = *on;
+
+dcl-proc show;
+  dcl-pi *n;
+    label varchar(20) const;
+  end-pi;
+  if %eof(GN58PF);
+    dsply (label + ' EOF');
+  else;
+    dsply (label + ' ' + %char(ORD) + ' ' + %char(LIN));
+  endif;
+end-proc;
+"#
+        .into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "A READE2 EOF",
+            "A CH READ 1 2",
+            "B READE2 EOF",
+            "B CH READ 1 3",
+            "C CH READ 2 1",
+            "C CH READP 1 2",
+            "D READE EOF",
+            "D CH READP 2 1",
+            "E READPE2 EOF",
+            "E CH READP 1 1",
+            "F CH READ 1 2",
+            "G CH READ 3 1",
+            "G CH READP 1 3",
+            "H READ CH READP 3 1",
+            "H READP CH READ 1 1",
+            "I READE3 EOF",
+            "I CH READ 3 1",
+        ]
+    );
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "READENK2".into(),
+        r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f GN58PF keyed;
+dcl-s kOrd zoned(3 : 0);
+dcl-s kLin packed(3 : 0);
+
+kOrd = 0;
+chain kOrd GN58PF;
+read GN58PF;
+show('LOW READ');
+chain kOrd GN58PF;
+readp GN58PF;
+show('LOW READP');
+
+kOrd = 1;
+kLin = 5;
+chain (kOrd : kLin) GN58PF;
+read GN58PF;
+show('MID READ');
+chain (kOrd : kLin) GN58PF;
+readp GN58PF;
+show('MID READP');
+chain (kOrd : kLin) GN58PF;
+kOrd = 2;
+reade kOrd GN58PF;
+show('MID READE');
+kOrd = 1;
+chain (kOrd : kLin) GN58PF;
+readpe kOrd GN58PF;
+show('MID READPE');
+chain (kOrd : kLin) GN58PF;
+read GN58PF;
+read GN58PF;
+show('MID READ2');
+
+kOrd = 9;
+chain kOrd GN58PF;
+read GN58PF;
+show('HIGH READ');
+chain kOrd GN58PF;
+readp GN58PF;
+show('HIGH READP');
+chain kOrd GN58PF;
+readp GN58PF;
+readp GN58PF;
+show('HIGH READP2');
+
+// A CHAIN that finds a record, then one that does not: READ.
+kOrd = 2;
+chain kOrd GN58PF;
+kOrd = 0;
+chain kOrd GN58PF;
+read GN58PF;
+show('AFTER FOUND READ');
+*inlr = *on;
+
+dcl-proc show;
+  dcl-pi *n;
+    label varchar(20) const;
+  end-pi;
+  if %eof(GN58PF);
+    dsply (label + ' EOF');
+  else;
+    dsply (label + ' ' + %char(ORD) + ' ' + %char(LIN));
+  endif;
+end-proc;
+"#
+        .into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "LOW READ 1 1",
+            "LOW READP EOF",
+            "MID READ 1 1",
+            "MID READP EOF",
+            "MID READE EOF",
+            "MID READPE EOF",
+            "MID READ2 1 3",
+            "HIGH READ 2 1",
+            "HIGH READP 1 3",
+            "HIGH READP2 1 1",
+            "AFTER FOUND READ 3 1",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn setgt_and_readpe_walk_backwards() {
     let url = require_db!();
