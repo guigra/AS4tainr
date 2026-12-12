@@ -46,7 +46,7 @@ pub fn null_fields(rec: &Record) -> Vec<String> {
 enum Position {
     /// Before the first record (file just opened, or `SETLL *LOVAL`).
     Start,
-    /// After the last record (`SETGT *HIVAL`, or read past the end).
+    /// After the last record (`SETGT *HIVAL`).
     End,
     /// `SETLL key`: before the first record whose key >= key.
     BeforeKey(Vec<String>),
@@ -54,16 +54,18 @@ enum Position {
     AfterKey(Vec<String>),
     /// On a specific record (after `CHAIN` or a successful read).
     AtRecord { keys: Vec<String>, rrn: i64 },
-    /// After READE reached the end of the key's records: READP and READPE
-    /// find no record until SETLL, SETGT or CHAIN positions the file again
-    /// (golden capture tools/golden/native58 n58_r, PUB400, IBM i 7.5,
-    /// 2026-11-17: READPE right after READE's end of file is end of file;
-    /// ILE RPG Reference, "READ (Read a Record)", IBM i 7.5,
+    /// After a read reached end of file (READ, READP, READE or READPE):
+    /// no read finds a record, in either direction, until SETLL, SETGT or
+    /// CHAIN positions the file again (ILE RPG Reference, "READ (Read a
+    /// Record)", IBM i 7.5,
     /// https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/zzread.htm, read
     /// 2026-11-23: "The file must be repositioned after an EOF condition").
-    /// READ finds none either, twice (tools/golden/native220 n220_rd,
-    /// PUB400, IBM i 7.5, 2026-11-23: "READ EOF", "READ2 EOF").
-    EndedAfterKey(Vec<String>),
+    /// PUB400, IBM i 7.5: after READE's end of file, READ twice
+    /// (tools/golden/native220 n220_rd, 2026-11-23) and READPE
+    /// (tools/golden/native58 n58_r, 2026-11-17); after READ's, READP's
+    /// and READPE's, each of READ, READP, READE and READPE
+    /// (tools/golden/native238 n238_rd, 2026-12-12).
+    Ended,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -632,7 +634,7 @@ impl OpenFile {
             (Position::Start, Dir::Forward) | (Position::End, Dir::Backward) => Some("TRUE".into()),
             (Position::Start, Dir::Backward)
             | (Position::End, Dir::Forward)
-            | (Position::EndedAfterKey(_), _) => None,
+            | (Position::Ended, _) => None,
             (Position::BeforeKey(p), Dir::Forward) => Some(self.key_cond(p, ">=", params, None)?),
             (Position::BeforeKey(p), Dir::Backward) => Some(self.key_cond(p, "<", params, None)?),
             (Position::AfterKey(p), Dir::Forward) => Some(self.key_cond(p, ">", params, None)?),
@@ -671,7 +673,10 @@ impl OpenFile {
         Ok(rows.first().map(|r| self.row_to_record(r)))
     }
 
-    fn land(&mut self, found: Option<(Record, i64)>, at_end: Position) -> ReadResult {
+    /// A read's outcome: on the record found, or end of file
+    /// (`Position::Ended`: no read goes on until the file is positioned
+    /// again).
+    fn land(&mut self, found: Option<(Record, i64)>) -> ReadResult {
         match found {
             Some((rec, rrn)) => {
                 self.pos = Position::AtRecord {
@@ -688,7 +693,7 @@ impl OpenFile {
                 }
             }
             None => {
-                self.pos = at_end;
+                self.pos = Position::Ended;
                 self.current_rrn = None;
                 self.eof = true;
                 ReadResult::none()
@@ -714,16 +719,7 @@ impl OpenFile {
         }
         let order = self.order_by(&dir);
         let row = self.fetch_one(client, &where_, &order, &params).await?;
-        // READE/READPE that runs out of matching records leaves the file at
-        // the end (or start) of that key's range; after READE's, no read
-        // goes on until the file is positioned again.
-        let at_end = match (&equal_key, &dir) {
-            (Some(k), Dir::Forward) => Position::EndedAfterKey(k.clone()),
-            (Some(k), Dir::Backward) => Position::BeforeKey(k.clone()),
-            (None, Dir::Forward) => Position::End,
-            (None, Dir::Backward) => Position::Start,
-        };
-        Ok(self.land(row, at_end))
+        Ok(self.land(row))
     }
 
     // ---- positioning --------------------------------------------------
@@ -779,7 +775,7 @@ impl OpenFile {
         let row = self.fetch_one(client, &cond, &order, &params).await?;
         self.last_key = Some(key.to_vec());
         let r = match row {
-            Some(found) => self.land(Some(found), Position::Start),
+            Some(found) => self.land(Some(found)),
             None => {
                 // Not found: no current record. A following READ starts at
                 // the key position, which matches what programs rely on.
@@ -803,7 +799,7 @@ impl OpenFile {
             return self.read_dir(client, Dir::Forward, None).await;
         }
         if let Some(next) = self.block.pop_front() {
-            return Ok(self.land(Some(next), Position::End));
+            return Ok(self.land(Some(next)));
         }
         let mut params = Vec::new();
         let Some(where_) = self.position_cond(&Dir::Forward, &mut params)? else {
@@ -821,7 +817,7 @@ impl OpenFile {
         let mut rows = rows.iter().map(|r| self.row_to_record(r));
         let first = rows.next();
         self.block = rows.collect();
-        Ok(self.land(first, Position::End))
+        Ok(self.land(first))
     }
 
     pub async fn read_previous(&mut self, client: &Client) -> Result<ReadResult> {

@@ -255,6 +255,10 @@ async fn prepared_statements_see_the_file_as_it_is_at_each_operation() {
         )
         .await
         .unwrap();
+    // After READ's end of file, the file is positioned again before
+    // READP (SETGT *HIVAL): no read goes on without it (PUB400, IBM i 7.5,
+    // 2026-12-12, tools/golden/native238 n238_rd: "A READP EOF").
+    f.setgt(&client, &[]).await.unwrap();
     assert_eq!(
         field(&f.read_previous(&client).await.unwrap(), "CUSNO"),
         "6"
@@ -538,6 +542,260 @@ dsply ('GT2 RPE2 ' + %trim(NAME));
             "RE12 AGAIN EOF",
             "RPE2 EOF",
             "GT2 RPE2 Delta",
+        ]
+    );
+}
+
+/// After READ, READP, READE or READPE reaches end of file, no read finds a
+/// record, in either direction, until SETLL, SETGT or CHAIN positions the
+/// file again. Expected values: PUB400, IBM i 7.5, 2026-12-12
+/// (tools/golden/native238 n238_rd in the native fork, with this file, its
+/// rows in this order and this program, its lines written with DSPLY
+/// here); ILE RPG Reference, "READ (Read a Record)", IBM i 7.5,
+/// https://www.ibm.com/docs/en/ssw_ibm_i_75/rzasd/zzread.htm, read
+/// 2026-11-23 ("The file must be repositioned after an EOF condition").
+#[tokio::test]
+async fn no_read_goes_on_after_end_of_file_until_the_file_is_positioned() {
+    use as4tainr_core::rpg;
+    let url = require_db!();
+    let (mut client, lib) = setup(&url).await;
+    let dds = r#"     A                                      UNIQUE
+     A          R GN58FMT
+     A            ORD            3S 0
+     A            LIN            3P 0
+     A            NAME          10A
+     A            AMT            7P 2
+     A            HX             2H
+     A          K ORD
+     A          K LIN
+"#;
+    let pf = dds::parse_pf("GN58PF", dds).unwrap();
+    catalog::create_physical_file(&mut client, &lib, &pf)
+        .await
+        .unwrap();
+    let mut f = open(&client, &lib, "GN58PF").await;
+    for (ord, lin, name, amt, hx) in [
+        ("1", "2", "Beta", "-3.25", "0000"),
+        ("2", "1", "Delta", "99999.99", "C1C2"),
+        ("1", "1", "Alpha", "10.50", "C1C2"),
+        ("3", "1", "Echo", "1", "4040"),
+        ("1", "3", "Gamma", "0", "FFFF"),
+    ] {
+        let rec: rla::Record = [
+            ("ORD", ord),
+            ("LIN", lin),
+            ("NAME", name),
+            ("AMT", amt),
+            ("HX", hx),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        f.write(&client, &rec).await.unwrap();
+    }
+    let src = r#"**free
+ctl-opt dftactgrp(*no);
+dcl-f GN58PF keyed;
+dcl-s kOrd zoned(3 : 0);
+
+// A. READ to the end, then READ, READP, READE and READPE.
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+show('A READ');
+read GN58PF;
+show('A READ2');
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+readp GN58PF;
+show('A READP');
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+kOrd = 3;
+reade kOrd GN58PF;
+show('A READE');
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+readpe kOrd GN58PF;
+show('A READPE');
+
+// B. READP to the start, then READP, READ, READE and READPE.
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+show('B READP');
+readp GN58PF;
+show('B READP2');
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+read GN58PF;
+show('B READ');
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+kOrd = 1;
+reade kOrd GN58PF;
+show('B READE');
+setll *hival GN58PF;
+readp GN58PF;
+dow not %eof(GN58PF);
+  readp GN58PF;
+enddo;
+readpe kOrd GN58PF;
+show('B READPE');
+
+// C. READPE to the start of key 1's records, then READPE, READP, READ
+// and READE.
+kOrd = 1;
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+show('C READPE');
+readpe kOrd GN58PF;
+show('C READPE2');
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+readp GN58PF;
+show('C READP');
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+read GN58PF;
+show('C READ');
+setgt kOrd GN58PF;
+readpe kOrd GN58PF;
+dow not %eof(GN58PF);
+  readpe kOrd GN58PF;
+enddo;
+reade kOrd GN58PF;
+show('C READE');
+
+// D. READE to the end of key 1's records, then READE with the same key,
+// READE with another key, and READP.
+kOrd = 1;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+reade kOrd GN58PF;
+show('D READE');
+kOrd = 2;
+reade kOrd GN58PF;
+show('D READE2');
+kOrd = 1;
+setll kOrd GN58PF;
+reade kOrd GN58PF;
+dow not %eof(GN58PF);
+  reade kOrd GN58PF;
+enddo;
+readp GN58PF;
+show('D READP');
+
+// E. After READ's end of file: SETLL, SETGT and CHAIN position the file
+// again.
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+kOrd = 2;
+setll kOrd GN58PF;
+read GN58PF;
+show('E SETLL READ');
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+setgt kOrd GN58PF;
+readp GN58PF;
+show('E SETGT READP');
+setll *loval GN58PF;
+read GN58PF;
+dow not %eof(GN58PF);
+  read GN58PF;
+enddo;
+chain kOrd GN58PF;
+read GN58PF;
+show('E CHAIN READ');
+*inlr = *on;
+
+// What the last read found: a record, or end of file.
+dcl-proc show;
+  dcl-pi *n;
+    label varchar(20) const;
+  end-pi;
+  if %eof(GN58PF);
+    dsply (label + ' EOF');
+  else;
+    dsply (label + ' ' + %char(ORD) + ' ' + %char(LIN));
+  endif;
+end-proc;
+"#;
+    let r = rpg::call(
+        &url,
+        vec![lib.clone()],
+        "QSECOFR".into(),
+        None,
+        None,
+        None,
+        "READEOF2".into(),
+        src.into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "A READ EOF",
+            "A READ2 EOF",
+            "A READP EOF",
+            "A READE EOF",
+            "A READPE EOF",
+            "B READP EOF",
+            "B READP2 EOF",
+            "B READ EOF",
+            "B READE EOF",
+            "B READPE EOF",
+            "C READPE EOF",
+            "C READPE2 EOF",
+            "C READP EOF",
+            "C READ EOF",
+            "C READE EOF",
+            "D READE EOF",
+            "D READE2 EOF",
+            "D READP EOF",
+            "E SETLL READ 2 1",
+            "E SETGT READP 2 1",
+            "E CHAIN READ 3 1",
         ]
     );
 }

@@ -1,0 +1,11 @@
+# Reads after an end of file other than READE's (native220 n220_rd has
+# READ after READE's): READ, READP, READPE and READE's end of file, then
+# each read before the file is positioned again; SETLL, SETGT and CHAIN
+# after READ's end of file; READ and READP after a CHAIN that finds no
+# record (one batch, one connection).
+# Run: GOLDEN_LIB=<library> GOLDEN_HOME=/home/<user> tools/golden/golden.sh -l tools/golden/native238.txt -f tools/golden/native238
+n238_src|!system -q "DLTF FILE(@LIB@/GN58PF)"; system -q "CRTSRCPF FILE(@LIB@/GN58SRC) RCDLEN(92)"; system -q "ADDPFM FILE(@LIB@/GN58SRC) MBR(GN58PF) SRCTYPE(PF)"; system "CPYFRMSTMF FROMSTMF('@HOME@/gld/gn58pf.pf') TOMBR('/QSYS.LIB/@LIB@.LIB/GN58SRC.FILE/GN58PF.MBR') MBROPT(*REPLACE)"
+n238_crtpf|!system -s "CRTPF FILE(@LIB@/GN58PF) SRCFILE(@LIB@/GN58SRC)"
+n238_rows|RUNSQL SQL('INSERT INTO @LIB@/GN58PF VALUES(1, 2, ''Beta'', -3.25, X''0000''), (2, 1, ''Delta'', 99999.99, X''C1C2''), (1, 1, ''Alpha'', 10.50, X''C1C2''), (3, 1, ''Echo'', 1, X''4040''), (1, 3, ''Gamma'', 0, X''FFFF'')') COMMIT(*NONE)
+n238_crt_rd|!system -s "CRTSQLRPGI OBJ(@LIB@/GN238RD) SRCSTMF('@HOME@/gld/gn238rd.rpgle') COMMIT(*NONE) OBJTYPE(*PGM)"
+n238_rd|!cd @HOME@/gld && rm -f gn1.out && system "CALL PGM(@LIB@/GN238RD)"; cat gn1.out; rm -f gn1.out
