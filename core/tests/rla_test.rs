@@ -134,6 +134,86 @@ async fn read_returns_key_order_not_arrival_order() {
     assert!(f.read(&client).await.unwrap().eof);
 }
 
+/// A program's blocked reads (ILE RPG Reference, "BLOCK(*YES |*NO)", IBM
+/// i 7.5, https://www.ibm.com/docs/en/i/7.5.0?topic=keywords-blockyes-no,
+/// read 2026-11-25: blocking changes how records reach the program, and
+/// BLOCK(*YES) blocks an input file the program also positions with SETLL
+/// and CHAIN) give the records the operations define, past the end of a
+/// block too:
+/// - READ: the next record in key order, then end of file (ILE RPG
+///   Reference, "READ (Read a Record)",
+///   IBM i 7.5);
+/// - READP: the record before the one last read ("READP (Read Prior
+///   Record)");
+/// - CHAIN then READ: the record after the one found ("CHAIN (Random
+///   Retrieval from a File)");
+/// - SETLL then READ: the first record whose key is not lower ("SETLL (Set
+///   Lower Limit)").
+/// 250 records: more than one block of records.
+#[tokio::test]
+async fn blocked_reads_give_the_records_the_operations_define() {
+    let url = require_db!();
+    let (client, lib) = setup(&url).await;
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {}.custmast (cusno, cusnam, cuscty, cusbal)
+                 SELECT n, 'Customer ' || n, 'City', n FROM generate_series(6, 250) n",
+                catalog::ident(&lib)
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let src = r#"**FREE
+dcl-f CUSTMAST keyed block(*yes);
+dcl-s n int(10);
+dcl-s i int(10);
+dcl-s prev packed(5:0);
+dcl-s gaps int(10);
+read CUSTMAST;
+dow not %eof(CUSTMAST);
+  n += 1;
+  if CUSNO <> prev + 1;
+    gaps += 1;
+  endif;
+  prev = CUSNO;
+  read CUSTMAST;
+enddo;
+dsply ('READ ' + %char(n) + ' LAST ' + %char(prev) + ' GAPS ' + %char(gaps));
+setll *loval CUSTMAST;
+for i = 1 to 150;
+  read CUSTMAST;
+endfor;
+readp CUSTMAST;
+dsply ('READP ' + %char(CUSNO));
+read CUSTMAST;
+dsply ('READ ' + %char(CUSNO));
+read CUSTMAST;
+dsply ('READ ' + %char(CUSNO));
+chain 20 CUSTMAST;
+read CUSTMAST;
+dsply ('CHAIN 20 READ ' + %char(CUSNO));
+setll 240 CUSTMAST;
+read CUSTMAST;
+dsply ('SETLL 240 READ ' + %char(CUSNO));
+*inlr = *on;
+"#;
+    let r = run_rpg(&url, &lib, "QSECOFR", "BLKREAD", src, None, None).await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "READ 250 LAST 250 GAPS 0",
+            "READP 149",
+            "READ 150",
+            "READ 151",
+            "CHAIN 20 READ 21",
+            "SETLL 240 READ 240",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn chain_found_and_not_found_with_field_formats() {
     let url = require_db!();
