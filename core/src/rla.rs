@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, Row};
+use tokio_postgres::{Client, Row, Statement};
 
 /// Record values as strings keyed by field name (numbers as plain decimal
 /// text). Character fields keep their trailing blanks.
@@ -155,7 +155,41 @@ pub struct OpenFile {
     blocking: bool,
     /// The records fetched ahead, in order, for the next READs.
     block: std::collections::VecDeque<(Record, i64)>,
+    /// The statements of this file's record operations, prepared once on
+    /// its connection (`with_statement_cache`), or `None`.
+    statements: Option<Statements>,
 }
+
+/// Statements prepared on one connection, by their SQL text. A record
+/// operation's statement depends only on the file and the kind of
+/// operation, so a file has few; PostgreSQL then parses and plans each
+/// once instead of at every READ, CHAIN, WRITE or UPDATE. What a statement
+/// returns does not change: each one still runs against the table as it
+/// is when it runs.
+///
+/// A prepared statement fails where its SQL text would not in two cases
+/// only, and neither can arise here:
+/// - its result's types changed with the table (0A000): every column a
+///   record operation returns is text (`FieldDef::read_expr`) and `rrn`
+///   is bigint, whatever the table's columns are;
+/// - it is used on another connection (26000): the RPG engine uses an open
+///   file on the one connection its machine borrows for its whole run, and
+///   drops the statements (`forget_statements`) when the run ends, before
+///   the file is kept for the program's next call.
+///
+/// So no error is retried: an error is the one the SQL text gives.
+#[derive(Default)]
+struct Statements {
+    /// The connection they were prepared on (its address): statements of
+    /// another connection are never used.
+    client: usize,
+    by_sql: std::collections::HashMap<String, Statement>,
+}
+
+/// How many prepared statements an open file keeps; when it has that many
+/// they are all dropped (and closed on the server) and prepared again as
+/// needed.
+const MAX_STATEMENTS: usize = 32;
 
 /// How many records a blocked READ fetches at once.
 const BLOCK_RECORDS: usize = 100;
@@ -261,7 +295,64 @@ impl OpenFile {
             lock_name: String::new(),
             blocking: false,
             block: std::collections::VecDeque::new(),
+            statements: None,
         }
+    }
+
+    /// Prepare the statements of record operations once and use them
+    /// again (`Statements`), on the connection this open file was made
+    /// with. Every result is text and the statements are dropped when the
+    /// run that made them ends (`forget_statements`), so a prepared
+    /// statement gives the same results and errors as one prepared at each
+    /// operation, also inside a transaction block (a change with trigger
+    /// programs).
+    pub fn with_statement_cache(mut self) -> Self {
+        self.statements = Some(Statements::default());
+        self
+    }
+
+    /// Drop the prepared statements (closed on the server): the file's
+    /// next operation may be on another connection.
+    pub fn forget_statements(&mut self) {
+        if let Some(cache) = self.statements.as_mut() {
+            *cache = Statements::default();
+        }
+    }
+
+    /// Run a record operation's statement, whose parameters are all text:
+    /// prepared once when the file has the statement cache, else as an
+    /// unnamed statement in one round trip.
+    async fn run_text(
+        &mut self,
+        client: &Client,
+        sql: &str,
+        params: &[String],
+    ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+        let Some(cache) = self.statements.as_mut() else {
+            return client.query_typed(sql, &as_text(params)).await;
+        };
+        // Another connection than the statements': they are dropped (a
+        // live connection's address is its own; see `Statements`).
+        let id = client as *const Client as usize;
+        if cache.client != id {
+            cache.by_sql.clear();
+            cache.client = id;
+        }
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
+        let st = match cache.by_sql.get(sql) {
+            Some(st) => st.clone(),
+            None => {
+                if cache.by_sql.len() >= MAX_STATEMENTS {
+                    cache.by_sql.clear();
+                }
+                let types = vec![Type::TEXT; params.len()];
+                let st = client.prepare_typed(sql, &types).await?;
+                cache.by_sql.insert(sql.to_string(), st.clone());
+                st
+            }
+        };
+        client.query(&st, &refs).await
     }
 
     /// Block input records, as the RPG compiler does for an input-only
@@ -667,7 +758,7 @@ impl OpenFile {
     }
 
     async fn fetch_one(
-        &self,
+        &mut self,
         client: &Client,
         where_: &str,
         order: &str,
@@ -681,8 +772,8 @@ impl OpenFile {
             self.select_list(),
             self.file.table()
         );
-        let row = client.query_typed_opt(&sql, &as_text(params)).await?;
-        Ok(row.map(|r| self.row_to_record(&r)))
+        let rows = self.run_text(client, &sql, params).await?;
+        Ok(rows.first().map(|r| self.row_to_record(r)))
     }
 
     /// A read's outcome: on the record found, or end of file
@@ -775,7 +866,7 @@ impl OpenFile {
             self.select_list(),
             self.file.table()
         );
-        let rows = client.query_typed(&sql, &as_text(&params)).await?;
+        let rows = self.run_text(client, &sql, &params).await?;
         let run = std::mem::take(&mut self.equal_run);
         let Some(row) = rows.first() else {
             return Ok(self.land(None, self.pos.clone()));
@@ -849,9 +940,8 @@ impl OpenFile {
         }
         let mut params = Vec::new();
         let cond = self.key_cond(key, "=", &mut params, None)?;
-        let row = self
-            .fetch_one(client, &cond, &self.order_by(&Dir::Forward), &params)
-            .await?;
+        let order = self.order_by(&Dir::Forward);
+        let row = self.fetch_one(client, &cond, &order, &params).await?;
         self.last_key = Some(key.to_vec());
         let r = match row {
             Some(found) => self.land(Some(found), Position::Start),
@@ -905,7 +995,7 @@ impl OpenFile {
             self.file.table(),
             self.order_by(&Dir::Forward)
         );
-        let rows = client.query_typed(&sql, &as_text(&params)).await?;
+        let rows = self.run_text(client, &sql, &params).await?;
         let mut rows = rows.iter().map(|r| self.row_to_record(r));
         let first = rows.next();
         self.block = rows.collect();
@@ -1005,10 +1095,13 @@ impl OpenFile {
                 exprs.join(", ")
             )
         };
-        let row = client
-            .query_typed_one(&sql, &as_text(&params))
+        let rows = self
+            .run_text(client, &sql, &params)
             .await
             .map_err(map_db_error)?;
+        let row = rows
+            .first()
+            .ok_or_else(|| anyhow!("INSERT into {} returned no row", self.file.file.name))?;
         Ok(row.get(0))
     }
 
@@ -1040,10 +1133,13 @@ impl OpenFile {
             sets.join(", "),
             params.len()
         );
-        let n = client
-            .execute_typed(&sql, &as_text(&params))
+        // UPDATE ... RETURNING: the rows returned are the rows changed.
+        let sql = format!("{sql} RETURNING rrn");
+        let n = self
+            .run_text(client, &sql, &params)
             .await
-            .map_err(map_db_error)?;
+            .map_err(map_db_error)?
+            .len();
         if n == 0 {
             bail!(
                 "CPF5013: record {rrn} of file {} no longer exists",

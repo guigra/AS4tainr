@@ -214,6 +214,72 @@ dsply ('SETLL 240 READ ' + %char(CUSNO));
     );
 }
 
+/// A program's record operations see the file as it is at each one,
+/// another job's changes included: without blocking, input records are not
+/// fetched ahead (ILE RPG Reference, "BLOCK(*YES |*NO)", IBM i 7.5,
+/// https://www.ibm.com/docs/en/i/7.5.0?topic=keywords-blockyes-no, read
+/// 2026-11-25), and an update file is not blocked. The changes here are
+/// the program's embedded SQL (its own connection, COMMIT(*NONE)). READ
+/// gives the next record ("READ (Read a Record)"), CHAIN the record of the
+/// key ("CHAIN (Random Retrieval from a File)"), UPDATE changes the record
+/// read ("UPDATE (Modify Existing Record)"), and a WRITE whose key a
+/// unique file already has fails with status 01021 (ILE RPG Reference,
+/// "File Exception/Error Codes", IBM i 7.5).
+#[tokio::test]
+async fn record_operations_see_the_file_as_it_is_at_each_one() {
+    let url = require_db!();
+    let (_client, lib) = setup(&url).await;
+    let src = r#"**FREE
+ctl-opt dftactgrp(*no);
+dcl-f CUSTMAST keyed usage(*update:*output);
+exec sql set option commit = *none;
+read CUSTMAST;
+dsply ('READ ' + %char(CUSNO));
+exec sql update CUSTMAST set CUSBAL = 7.77 where CUSNO = 2;
+exec sql insert into CUSTMAST (CUSNO, CUSNAM, CUSCTY, CUSBAL)
+  values (6, 'Six', 'City', 6);
+read CUSTMAST;
+dsply ('READ ' + %char(CUSNO) + ' ' + %char(CUSBAL));
+read CUSTMAST;
+dow not %eof(CUSTMAST);
+  dsply ('READ ' + %char(CUSNO));
+  read CUSTMAST;
+enddo;
+chain 4 CUSTMAST;
+CUSBAL = 0.10;
+update CUSTREC;
+exec sql update CUSTMAST set CUSNAM = 'Four' where CUSNO = 4;
+chain 4 CUSTMAST;
+dsply ('CHAIN 4 ' + %char(CUSBAL) + ' ' + %trim(CUSNAM));
+CUSNO = 7;
+CUSNAM = 'Seven';
+CUSCTY = 'City';
+CUSBAL = 7;
+write CUSTREC;
+write(e) CUSTREC;
+dsply ('WRITE 7 AGAIN ' + %char(%status(CUSTMAST)));
+chain 7 CUSTMAST;
+dsply ('CHAIN 7 ' + %trim(CUSNAM));
+*inlr = *on;
+"#;
+    let r = run_rpg(&url, &lib, "QSECOFR", "RECOPS", src, None, None).await;
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        r.messages,
+        [
+            "READ 1",
+            "READ 2 7.77",
+            "READ 3",
+            "READ 4",
+            "READ 5",
+            "READ 6",
+            "CHAIN 4 .10 Four",
+            "WRITE 7 AGAIN 1021",
+            "CHAIN 7 Seven",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn chain_found_and_not_found_with_field_formats() {
     let url = require_db!();

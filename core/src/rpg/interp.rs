@@ -2422,6 +2422,13 @@ impl<'a> Machine<'a> {
         if blocks_input(self.prog, i) {
             open = open.with_blocking();
         }
+        // Record operations prepare their statements once
+        // (rla::Statements). Not under commitment control, whose
+        // connection is not this run's: it is the commitment
+        // definition's, shared by the job's programs.
+        if self.files[i].cmt.is_none() {
+            open = open.with_statement_cache();
+        }
         if update {
             let (lib, pf) = self.block(crate::catalog::physical_file_of(
                 self.io.client,
@@ -5059,6 +5066,9 @@ impl<'a> Machine<'a> {
         for f in self.files.iter_mut() {
             if let Some(o) = f.open.as_mut() {
                 let _ = self.io.rt.block_on(o.release(self.io.client));
+                // Its statements were prepared on this run's connection;
+                // the next call may have another (rla::Statements).
+                o.forget_statements();
             }
         }
         // Ended without LR (a cycle program by RETURN or RT; a program
@@ -7928,7 +7938,19 @@ impl<'a> Machine<'a> {
         for n in names {
             m.flush_printer(&n)?;
         }
-        let files: Vec<Option<OpenFile>> = m.files.iter_mut().map(|f| f.open.take()).collect();
+        // A kept file's statements were prepared on this run's connection;
+        // the next call may have another (rla::Statements).
+        let files: Vec<Option<OpenFile>> = m
+            .files
+            .iter_mut()
+            .map(|f| {
+                let mut o = f.open.take();
+                if let Some(o) = o.as_mut() {
+                    o.forget_statements();
+                }
+                o
+            })
+            .collect();
         let printers = std::mem::take(&mut m.printers);
         if files.iter().any(|f| f.is_some()) || !printers.is_empty() {
             if let Ok(mut g) = MODULE_FILES.lock() {
