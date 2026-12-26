@@ -656,3 +656,97 @@ fn system_output_to_a_closed_pipe() {
     assert!(!err.contains("panicked"), "panicked: {err}");
     assert_eq!(out.status.code(), Some(141), "stderr: {err}");
 }
+
+/// `as4tainr xmlservice-cli` with standard input.
+fn xmlservice_cli(url: &str, args: &[&str], input: &str) -> Run {
+    use std::io::Write;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_as4tainr"))
+        .arg("--database-url")
+        .arg(url)
+        .arg("xmlservice-cli")
+        .arg("--argv0")
+        .arg("/QOpenSys/pkgs/bin/xmlservice-cli")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // -h and -v end without reading it: the write may find the pipe closed.
+    let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+    let o = c.wait_with_output().unwrap();
+    let lines = |b: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(b)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    assert!(o.stdout.is_empty() || o.stdout.ends_with(b"\n"));
+    Run {
+        out: lines(&o.stdout),
+        err: lines(&o.stderr),
+        rc: o.status.code().unwrap_or(-1),
+    }
+}
+
+/// PASE's xmlservice-cli, which itoolkit's SSH transport runs. Source:
+/// golden capture tools/golden/xmlservice-cli.txt (PUB400, IBM i 7.5,
+/// 2026-12-26): `-h` writes its usage to standard output, exit status 0
+/// (x_cli_usage); `-v` writes `xmlservice-cli 1.1.0` (x_cli_version); an
+/// unknown option writes `PATH: illegal option -- x` and the usage to
+/// standard error, exit status 1 (x_cli_badopt); XML from standard input
+/// gives XMLSERVICE's output and a new line, exit status 0 (x_cli_cmd).
+/// With no -c or -i both are empty (XMLSERVICE, utils/xmlservice-cli.c,
+/// BSD-3-Clause; -c is passed on: x_cli_ctl). The XML goes through
+/// QXMLSERV.iPLUGR15M (XMLSERVICE's xmlstoredp.sql: IPC CHAR(1024), CTL
+/// CHAR(1024), CI CLOB(15M), one result set; PUB400's parameters in
+/// x_cli_parms): here a procedure of that
+/// signature that gives back what it is passed, in two rows.
+#[test]
+fn xmlservice_cli_runs_xml_through_qxmlserv() {
+    let Some(url) = db_url() else {
+        eprintln!("skipped: AS4TAINR_TEST_DATABASE_URL not set");
+        return;
+    };
+    let _ = system(&url, &["DLTLIB QXMLSERV"]);
+    assert_eq!(system(&url, &["CRTLIB QXMLSERV"]).rc, 0);
+    let create = "RUNSQL SQL('CREATE PROCEDURE QXMLSERV.IPLUGR15M (IN IPC CHAR(1024), IN CTL CHAR(1024), IN CI CLOB(15M)) DYNAMIC RESULT SETS 1 BEGIN DECLARE C CURSOR WITH RETURN FOR SELECT P FROM (SELECT 1 AS N, TRIM(IPC) CONCAT ''|'' CONCAT TRIM(CTL) CONCAT ''|'' AS P FROM SYSIBM.SYSDUMMY1 UNION ALL SELECT 2, CAST(CI AS VARCHAR(32000)) FROM SYSIBM.SYSDUMMY1) AS T ORDER BY N; OPEN C; END') COMMIT(*NONE)";
+    let r = system(&url, &[create]);
+    assert_eq!(r.rc, 0, "{:?} {:?}", r.out, r.err);
+
+    let r = xmlservice_cli(&url, &["-h"], "");
+    assert_eq!(
+        (r.rc, r.out, r.err),
+        (
+            0,
+            vec![
+                "usage: /QOpenSys/pkgs/bin/xmlservice-cli [-h] [-v] [-c ctl] [-i ipc]".to_string()
+            ],
+            vec![]
+        )
+    );
+    let r = xmlservice_cli(&url, &["-v"], "");
+    assert_eq!((r.rc, r.out), (0, vec!["xmlservice-cli 1.1.0".to_string()]));
+    let r = xmlservice_cli(&url, &["-x"], "");
+    assert_eq!(
+        (r.rc, r.out, r.err),
+        (
+            1,
+            vec![],
+            vec![
+                "/QOpenSys/pkgs/bin/xmlservice-cli: illegal option -- x".to_string(),
+                "usage: /QOpenSys/pkgs/bin/xmlservice-cli [-h] [-v] [-c ctl] [-i ipc]".to_string()
+            ]
+        )
+    );
+
+    let xml = "<?xml version='1.0'?><xmlservice><cmd>CHGLIBL LIBL(QGPL)</cmd></xmlservice>";
+    let r = xmlservice_cli(&url, &[], xml);
+    assert_eq!((r.rc, r.out, r.err), (0, vec![format!("||{xml}")], vec![]));
+    let r = xmlservice_cli(&url, &["-c", "*here *cdata", "-i", "/tmp/x"], xml);
+    assert_eq!(
+        (r.rc, r.out, r.err),
+        (0, vec![format!("/tmp/x|*here *cdata|{xml}")], vec![])
+    );
+    let _ = system(&url, &["DLTLIB QXMLSERV"]);
+}

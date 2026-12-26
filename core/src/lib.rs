@@ -116,3 +116,4 @@ pub mod users;
 pub mod usrspc;
 pub mod web;
 pub mod workstn;
+pub mod xmlservice_cli;

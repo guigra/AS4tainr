@@ -203,6 +203,18 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// PASE's xmlservice-cli: XMLSERVICE XML from standard input run, its
+    /// output on standard output (`xmlservice-cli [-h] [-v] [-c ctl] [-i
+    /// ipc]`), through QXMLSERV.iPLUGR15M. The job runs for
+    /// AS4TAINR_USER, else QSECOFR.
+    #[command(name = "xmlservice-cli", disable_help_flag = true)]
+    XmlserviceCli {
+        /// The name it was started by, shown in its usage.
+        #[arg(long, hide = true, default_value = "xmlservice-cli")]
+        argv0: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Serve the Mapepire database protocol (Code for IBM i's SQL) to one
     /// client on standard input and output, as the Mapepire server's
     /// single mode does: JSON requests in, JSON replies out, one per
@@ -668,6 +680,45 @@ async fn run(cli: Cli) -> Result<u8> {
             for l in &out.stderr {
                 eprintln!("{l}");
             }
+            return Ok(out.status);
+        }
+        Cmd::XmlserviceCli { argv0, args } => {
+            use std::io::Write;
+            let (ctl, ipc) = match as4tainr_core::xmlservice_cli::options(&argv0, &args) {
+                Ok(o) => o,
+                Err(out) => {
+                    std::io::stdout().write_all(&out.stdout)?;
+                    std::io::stdout().flush()?;
+                    std::io::stderr().write_all(&out.stderr)?;
+                    return Ok(out.status);
+                }
+            };
+            let mut input = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut input)?;
+            let client = runtime::connect_db(&cli.database_url).await?;
+            catalog::init(&client).await?;
+            let env = commands::Environment {
+                database_url: cli.database_url.clone(),
+            };
+            let user = std::env::var("AS4TAINR_USER")
+                .ok()
+                .map(|u| u.trim().to_ascii_uppercase())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "QSECOFR".into());
+            let job = commands::Job {
+                client: &client,
+                env: &env,
+                user,
+                curlib: curlib.clone(),
+                libl: libl.clone(),
+                display: None,
+                id: None,
+                calls: Default::default(),
+            };
+            let out = as4tainr_core::xmlservice_cli::run(&job, &argv0, &ctl, &ipc, &input).await;
+            std::io::stdout().write_all(&out.stdout)?;
+            std::io::stdout().flush()?;
+            std::io::stderr().write_all(&out.stderr)?;
             return Ok(out.status);
         }
         Cmd::Mapepire { args } => {

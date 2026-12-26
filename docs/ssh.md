@@ -59,6 +59,15 @@ a 5250 session first. Only passwords are taken (no keys yet).
   `java ... -jar mapepire-server-X.Y.Z.jar --single` sent over SSH is
   answered by it directly. `as4tainr mapepire` serves it on standard input
   and output too.
+- XMLSERVICE's `xmlservice-cli` at `/QOpenSys/pkgs/bin/xmlservice-cli`
+  (`[-h] [-v] [-c ctl] [-i ipc]`; what Python's and Node's itoolkit run for
+  their SSH transport): the XML on standard input goes through
+  XMLSERVICE's SQL procedure `QXMLSERV.iPLUGR15M` and its output comes
+  back on standard output. IBM i's program calls XMLSERVICE in the
+  library QXMLSERV, so the procedure must be there: build XMLSERVICE into
+  QXMLSERV (its `configure --library=QXMLSERV`), or create
+  `QXMLSERV.iPLUGR15M` over XMLSERVICE's service program as
+  `tools/legacy.sh` does. `as4tainr xmlservice-cli` runs it outside SSH.
 
 `ssh host` without a command (and Code for IBM i's terminal) gets an
 interactive session: each line typed runs as a command, as above, in the

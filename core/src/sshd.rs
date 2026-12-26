@@ -216,6 +216,13 @@ fn pase_files() -> Vec<(String, PaseFile)> {
             v.push((format!("/QOpenSys/pkgs/bin/{t}"), PaseFile::Link(p)));
         }
     }
+    // XMLSERVICE's xmlservice-cli (itoolkit's SSH transport runs it).
+    v.push((
+        "/QOpenSys/pkgs/bin/xmlservice-cli".into(),
+        PaseFile::Script(format!(
+            "#!/bin/sh\nexec {exe} xmlservice-cli --argv0 \"$0\" \"$@\"\n"
+        )),
+    ));
     // iconv: PASE's names its code sets IBM-NNN (IBM-273, IBM-1208, as
     // Code for IBM i passes them: IBMiContent.ts convertFromUTF8); the
     // container's iconv knows them as IBM273, IBM037, UTF-8.

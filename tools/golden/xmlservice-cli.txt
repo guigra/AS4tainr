@@ -1,0 +1,9 @@
+# xmlservice-cli (PASE, /QOpenSys/pkgs/bin; itoolkit's SSH transport runs it): its options, XML through it with and without -c, and the parameters of QXMLSERV's iPLUGR15M. PUB400, IBM i 7.5, 2026-12-26.
+# Run: GOLDEN_LIB=<library> GOLDEN_HOME=/home/<user> tools/golden/golden.sh -l tools/golden/xmlservice-cli.txt
+x_cli_usage|!ls -l /QOpenSys/pkgs/bin/xmlservice-cli 2>&1; /QOpenSys/pkgs/bin/xmlservice-cli -h 2>/dev/null; echo "exit=$?"
+x_cli_version|!/QOpenSys/pkgs/bin/xmlservice-cli -v 2>&1; echo "exit=$?"
+x_cli_badopt|!/QOpenSys/pkgs/bin/xmlservice-cli -x 2>/dev/null; echo "exit=$?"; echo "--- stderr"; /QOpenSys/pkgs/bin/xmlservice-cli -x 2>&1 >/dev/null
+x_cli_cmd|!echo "<?xml version='1.0'?><xmlservice><cmd>CHGLIBL LIBL(QGPL)</cmd><sh>echo hi</sh></xmlservice>" | /QOpenSys/pkgs/bin/xmlservice-cli 2>&1; echo "exit=$?"
+x_cli_ctl|!echo "<?xml version='1.0'?><xmlservice><cmd>CHGLIBL LIBL(QGPL)</cmd></xmlservice>" | /QOpenSys/pkgs/bin/xmlservice-cli -c '*here *cdata' 2>&1; echo "exit=$?"
+x_cli_empty|!printf '' | /QOpenSys/pkgs/bin/xmlservice-cli 2>&1 | od -c | head -5; echo "exit=$?"
+x_cli_parms|!/usr/bin/qsh -c "db2 \"SELECT ORDINAL_POSITION, PARAMETER_MODE, PARAMETER_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM QSYS2.SYSPARMS WHERE SPECIFIC_SCHEMA = 'QXMLSERV' AND SPECIFIC_NAME = 'IPLUGR15M' ORDER BY ORDINAL_POSITION\""

@@ -507,6 +507,13 @@ for m in xmlstoredp $xmods; do xlist="$xlist XMLSERVICE/$(echo $m | tr 'a-z' 'A-
 xs "CRTSRVPGM SRVPGM(XMLSERVICE/XMLSTOREDP) MODULE($xlist) EXPORT(*SRCFILE) SRCFILE(XMLSERVICE/QSRVSRC) ACTGRP(*CALLER) TGTRLS(*CURRENT)" | tail -1
 xs "RUNSQLSTM SRCSTMF('/home/xmlservice/src/xmlstoredp.sql')" | grep -E "^SQL79" | tail -1
 "$bin" --libl XMLSERVICE,QGPL sql "CALL XMLSERVICE.IPLUG4K('*NA', '*here', '<?xml version=''1.0''?><xmlservice><cmd>CHGLIBL LIBL(QGPL)</cmd></xmlservice>', ?)" 2>&1 | tr -d '\n'; echo
+# PASE's xmlservice-cli (itoolkit's SSH transport) goes through
+# QXMLSERV.iPLUGR15M, in the library IBM i's program names: made there
+# over the service program just built, then the XML PUB400 was given
+# (tools/golden/xmlservice-cli.txt x_cli_cmd) run through it.
+xs "CRTLIB QXMLSERV" | tail -1
+"$bin" sql "CREATE OR REPLACE PROCEDURE QXMLSERV.iPLUGR15M(IN IPC CHAR(1024), IN CTL CHAR(1024), IN CI CLOB(15M)) LANGUAGE RPGLE NOT DETERMINISTIC MODIFIES SQL DATA RESULT SETS 1 EXTERNAL NAME 'XMLSERVICE/XMLSTOREDP(iPLUGR15M)' PARAMETER STYLE GENERAL" 2>&1 | tail -1
+echo "<?xml version='1.0'?><xmlservice><cmd>CHGLIBL LIBL(QGPL)</cmd><sh>echo hi</sh></xmlservice>" | AS4TAINR_QSH=1 "$bin" xmlservice-cli 2>&1; echo "exit=$?"
 # The Makefile's build-test target: the ZZ test programs and service
 # programs its tests call (zzjava needs Java: not built).
 for p in zzbigboy zzcall zzcust zzdeep zzerich zzmore zznone zzsimp zzvlad zzvlad2 zzvlad3; do
